@@ -384,9 +384,9 @@ int main(int argc, char** argv) {
     add("Measured bandwidth ceiling: **%.0f GB/s** (%.0f%% of the %.0f GB/s spec). "
         "Weights are cold in L2 on every launch. `%% ceiling` = achieved / measured ceiling.\n\n",
         ceiling, 100 * ceiling / opt.peak_gbs, opt.peak_gbs);
-    add("| kernel | idea |\n|---|---|\n");
+    md += "| kernel | idea |\n|---|---|\n";
     for (const Kernel& k : KERNELS) add("| %s | %s |\n", k.name, k.idea);
-    add("\n| shape | B | kernel | us | GB/s | %% ceiling | max rel err | check |\n|---|---|---|---|---|---|---|---|\n");
+    md += "\n| shape | B | kernel | us | GB/s | % ceiling | max rel err | check |\n|---|---|---|---|---|---|---|---|\n";
     for (const Row& r : rows)
         add("| %s | %d | %s | %.1f | %.0f | %.0f | %.1e | %s |\n", r.shape.c_str(), r.B, r.kernel.c_str(),
             r.us, r.gbs, r.pct_ceiling, r.err, r.ok ? "ok" : "**FAIL**");
