@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[dev]"
+      - run: pytest -q
+
+  cpp-reference:
+    name: C++ reference tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make kernels-test
+
+  metal:
+    name: Metal kernels (correctness only)
+    # GitHub's Apple Silicon runners are VMs with a virtual GPU: kernels run,
+    # but timings are not meaningful. This job checks correctness only.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make kernels/build/bench_metal
+      - run: ./kernels/build/bench_metal --shape 2,1024 --shape 1,8192 --iters 3
