@@ -1,0 +1,80 @@
+# Every experiment is one variant: an engine plus the flags that differ from baseline.
+# Add a variant here; no code changes needed.
+
+[cloud]
+model = "Qwen/Qwen3-8B"
+max_model_len = 8192
+default_concurrency = "1,8,32,128"
+
+[cloud.variants.bf16]
+engine = "vllm"
+args = []
+note = "default vLLM: CUDA graphs + prefix caching on"
+
+[cloud.variants.fp8]
+engine = "vllm"
+args = ["--quantization", "fp8"]
+note = "8-bit weights: half the bytes per decode step, 2x tensor-core FLOPs for prefill"
+
+[cloud.variants.fp8_kv]
+engine = "vllm"
+args = ["--quantization", "fp8", "--kv-cache-dtype", "fp8"]
+note = "also halves KV-cache bytes, so more sequences fit"
+
+[cloud.variants.ngram]
+engine = "vllm"
+args = ["--quantization", "fp8", "--speculative-config",
+        '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2}']
+note = "speculative decoding from prompt n-grams; use --workload repeat"
+
+[cloud.variants.eager]
+engine = "vllm"
+args = ["--quantization", "fp8", "--enforce-eager"]
+note = "CUDA graphs off: shows kernel-launch overhead"
+
+[cloud.variants.no_prefix]
+engine = "vllm"
+args = ["--quantization", "fp8", "--no-enable-prefix-caching"]
+note = "prefix cache off; use --workload shared"
+
+[cloud.variants.small_batch]
+engine = "vllm"
+args = ["--quantization", "fp8", "--max-num-seqs", "16"]
+note = "caps the scheduler's batch size"
+
+[cloud.variants.sglang]
+engine = "sglang"
+args = []
+note = "SGLang default: RadixAttention prefix cache, overlap scheduler"
+
+[cloud.variants.sglang_fp8]
+engine = "sglang"
+args = ["--quantization", "fp8"]
+note = "SGLang with 8-bit weights"
+
+[cloud.variants.sglang_fp8_kv]
+engine = "sglang"
+args = ["--quantization", "fp8", "--kv-cache-dtype", "fp8_e4m3"]
+note = "SGLang with 8-bit weights and KV cache"
+
+[cloud.variants.sglang_noradix]
+engine = "sglang"
+args = ["--quantization", "fp8", "--disable-radix-cache"]
+note = "RadixAttention off; use --workload shared"
+
+[local]
+hf_repo = "mlx-community/Qwen3-1.7B-bf16"
+name = "qwen3-1.7b"
+default_concurrency = "1,4,16"
+
+[local.variants.bf16]
+bits = 16
+note = "baseline, 2 bytes per weight"
+
+[local.variants.8bit]
+bits = 8
+note = "int8 weights + group scales (M4 has no FP8 math)"
+
+[local.variants.4bit]
+bits = 4
+note = "int4 weights + group scales"

@@ -1,0 +1,58 @@
+VENV ?= .venv
+BIN := $(VENV)/bin
+VARIANTS ?= bf16,fp8,fp8_kv
+GPU ?= H100
+WORKLOAD ?= chat
+
+.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote
+
+setup:            ## create venv and install everything
+	python3 -m venv $(VENV)
+	$(BIN)/pip install -q --upgrade pip
+	$(BIN)/pip install -q -e ".[mac,cloud,dev]"
+
+test:             ## unit tests (no GPU, no network)
+	$(BIN)/pytest -q
+
+local:            ## benchmark [local] variants on this Mac
+	$(BIN)/inferlab-local
+
+modal-login:      ## one-time: opens browser to link your Modal account
+	$(BIN)/modal setup
+
+cloud:            ## benchmark [cloud] variants on a Modal GPU: make cloud VARIANTS=fp8,sglang_fp8 GPU=H100
+	$(BIN)/modal run -m inferlab.modal_app --variants $(VARIANTS) --gpu $(GPU) --workload $(WORKLOAD)
+
+VARIANT ?= fp8
+MODEL ?= Qwen/Qwen3-8B
+APP := inferlab-serve-$(subst _,-,$(VARIANT))
+
+keygen:           ## once: random API key into .env (gitignored)
+	@test -f .env && echo ".env exists, keeping it" || \
+	  (echo "INFERLAB_API_KEY=$$(openssl rand -hex 24)" > .env && chmod 600 .env && echo "wrote .env")
+
+serve: keygen     ## dev endpoint, lives until Ctrl-C: make serve VARIANT=fp8
+	VARIANT=$(VARIANT) GPU=$(GPU) $(BIN)/modal serve -m inferlab.modal_serve
+
+deploy: keygen    ## persistent endpoint, scales to zero after 5 idle min
+	VARIANT=$(VARIANT) GPU=$(GPU) $(BIN)/modal deploy -m inferlab.modal_serve
+
+stop:             ## remove a deployed endpoint: make stop VARIANT=fp8
+	$(BIN)/modal app stop $(APP)
+
+chat:             ## one streamed request: make chat URL=https://...modal.run
+	@set -a; . ./.env; set +a; curl -sN $(URL)/v1/chat/completions \
+	  -H "Authorization: Bearer $$INFERLAB_API_KEY" -H "Content-Type: application/json" \
+	  -d '{"model":"$(MODEL)","stream":true,"max_tokens":200,"messages":[{"role":"user","content":"Explain why LLM decode is memory-bound, in 3 sentences."}]}' \
+	  | sed -n 's/^data: //p' | grep -v DONE | $(BIN)/python -c "import sys,json;[print((json.loads(l)['choices'] or [{}])[0].get('delta',{}).get('content') or '',end='',flush=True) for l in sys.stdin]"; echo
+
+bench-remote:     ## benchmark a live endpoint from this Mac: make bench-remote URL=https://...
+	@set -a; . ./.env; set +a; $(BIN)/inferlab-bench --url $(URL) --model $(MODEL) \
+	  --concurrency 1,8,32,128 --max-tokens 256 --label remote-$(VARIANT) \
+	  --out results/remote-$(VARIANT)-chat.json
+
+compare:          ## table of every result file
+	$(BIN)/inferlab-compare results/*.json
+
+clean-logs:
+	rm -rf logs
