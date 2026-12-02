@@ -98,6 +98,29 @@ results/                  JSON per run: <device>-<variant>-<workload>.json
   still does 16-bit math.
 - At 16 concurrent users results vary ±25% between runs; repeat before concluding.
 
+## Results: Qwen3-4B on Kaggle T4 (16 GB, 320 GB/s, vLLM 0.34, fp16)
+
+Roofline floor for one decode step: 8 GB of weights / 320 GB/s = **25 ms/token**.
+
+| Variant | TPOT, 1 user | tok/s, 64 users (per GPU) | TTFT p50, 64 users |
+|---|---|---|---|
+| fp16, 1 T4 | 37 ms (67% of peak bandwidth) | 222 | 10.0 s |
+| fp16, 2 T4 tensor parallel | 22 ms (1.69x faster) | 235 | 2.1 s |
+| AWQ 4-bit, 1 T4 | 16 ms (2.35x faster) | 292 | 4.2 s |
+
+- 1 T4 decodes at ~215 GB/s, 67% of peak: the same fraction as the M4.
+- Tensor parallel gives 1.69x, not 2x: the T4s have no peer-to-peer link, so
+  every layer's all-reduce goes through PCIe via NCCL. Its bigger win is memory:
+  one T4 fits only 30,720 tokens of KV cache, so at 64 users requests queue
+  (TTFT 10 s); two T4s hold twice as much.
+- AWQ's 2.35x at 1 user shrinks to 1.3x at 64 users: with many users each step
+  is less about reading weights and more about compute and KV-cache reads.
+- n-gram speculative decoding: no gain (1.06x at 1 user, 0.77x at 8). vLLM
+  logged a 2-3% draft acceptance rate. Likely cause: Qwen3 answers in thinking
+  mode first, so its output doesn't copy the prompt. Rerun with thinking off.
+
+`results/T4-frontier.png` plots throughput per GPU against speed per user.
+
 ## Not yet verified
 
 `modal_app.py` and `modal_serve.py` import and build their commands (tests cover
