@@ -18,12 +18,17 @@ make results      # rebuild results/README.md from every result file
 
 ## C++ kernels
 
-[`kernels/`](kernels/README.md): decode attention written in C++ (CPU reference)
-and Metal (GPU), optimized step by step from 6 GB/s to ~104 GB/s on an M4,
-about 95%+ of the measured memory-bandwidth ceiling.
+[`kernels/`](kernels/README.md):
+
+- **Decode attention** in C++ (CPU reference) and Metal, optimized step by step
+  from 6 GB/s to ~104 GB/s on an M4, about 95%+ of the measured bandwidth ceiling.
+- **Decode matmul** in CUDA for the T4: fp16, 4-bit (W4A16, with the fast
+  "magic number" unpack) and int8 (W8A8 with `dp4a`), on Qwen3-4B's layer shapes.
+  Compiles in CI; not yet run on a GPU (`make kaggle-cuda-notebook`).
 
 ```bash
-make kernels-test && make kernels-bench
+make kernels-test && make kernels-bench   # CPU tests + Metal (Mac)
+make cuda-bench                          # CUDA (NVIDIA GPU)
 ```
 
 ## Free GPUs: Kaggle notebook
@@ -105,16 +110,15 @@ What the runs so far show:
 - **Splitting a model over two T4s costs efficiency.** 1.69x faster per user, but
   0.84-0.91x tokens per GPU below 64 users: the T4s have no peer-to-peer link, so
   every layer's all-reduce crosses PCIe.
-- **n-gram speculative decoding did nothing (2-3% of drafts accepted)** because
-  those runs had Qwen3's thinking mode on: it writes reasoning before copying any
-  code. The benchmark now turns thinking off by default; that run needs repeating.
-
-Results before this change have `"thinking": true` in their JSON.
+- **n-gram speculative decoding did nothing (2-3% of drafts accepted):** with
+  thinking on, Qwen3 writes reasoning before copying any code, so guesses copied
+  from the prompt fail. Thinking stays on; a learned draft model (EAGLE) is the
+  speculative method that fits reasoning output.
 
 ## Not yet verified
 
-- Kaggle variants `awq_dp2`, `no_prefix_tp1` and the `shared` workload, and
-  `ngram_tp1` with thinking off: in the notebook, not run yet.
+- Kaggle variants `awq_dp2`, `no_prefix_tp1` and the `shared` workload: in the
+  notebook, not run yet.
 - `modal_app.py` and `modal_serve.py` build their commands (tests cover this) but
   have never run: Modal requires a payment method for GPUs.
 - vLLM and SGLang are unpinned, so a flag may need adjusting on a new version.

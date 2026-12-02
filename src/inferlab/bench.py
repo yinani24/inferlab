@@ -9,8 +9,8 @@ Usage:
   inferlab-bench ... --workload repeat      # favours n-gram speculative decoding
   inferlab-bench ... --workload shared      # long shared system prompt (prefix caching)
 
-Thinking is off by default (chat_template_kwargs.enable_thinking=false): Qwen3
-otherwise writes reasoning first, which changes what the workloads measure.
+Thinking stays on (the model's default). --no-thinking sends
+chat_template_kwargs.enable_thinking=false for comparison runs.
 """
 import argparse
 import asyncio
@@ -54,7 +54,7 @@ def make_messages(workload, prompt_words, rng):
     return [{"role": "user", "content": user}]
 
 
-async def one_request(client, url, model, messages, max_tokens, thinking=False):
+async def one_request(client, url, model, messages, max_tokens, thinking=True):
     body = {"model": model, "messages": messages, "max_tokens": max_tokens,
             "temperature": 0, "stream": True,
             "stream_options": {"include_usage": True},
@@ -106,7 +106,7 @@ async def run_level(url, model, conc, n_requests, args):
             async with sem:
                 msgs = make_messages(args.workload, args.prompt_words, rng)
                 return await one_request(client, url, model, msgs, args.max_tokens,
-                                         getattr(args, "thinking", False))
+                                         getattr(args, "thinking", True))
         t0 = time.perf_counter()
         res = await asyncio.gather(*[worker() for _ in range(n_requests)])
         wall = time.perf_counter() - t0
@@ -152,7 +152,8 @@ def main(argv=None):
     p.add_argument("--prompt-words", type=int, default=400)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--workload", choices=["chat", "repeat", "shared"], default="chat")
-    p.add_argument("--thinking", action="store_true", help="let reasoning models think first")
+    p.add_argument("--no-thinking", dest="thinking", action="store_false",
+                   help="ask reasoning models to answer without thinking first")
     p.add_argument("--variant", "--label", dest="variant", default="run")
     p.add_argument("--device", default=None, help="e.g. T4, M4; groups the results tables")
     p.add_argument("--gpus", type=int, default=1)

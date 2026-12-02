@@ -85,7 +85,7 @@ def test_auth_header(monkeypatch):
     assert bench.auth_headers(SimpleNamespace()) == {"Authorization": "Bearer env"}
 
 
-def test_thinking_off_by_default(url):
+def test_thinking_on_by_default(url):
     import httpx
 
     async def go(**kw):
@@ -93,5 +93,5 @@ def test_thinking_off_by_default(url):
             await bench.one_request(c, url, "m", [{"role": "user", "content": "hi"}], 10, **kw)
         return FakeOpenAI.bodies[-1]["chat_template_kwargs"]["enable_thinking"]
 
-    assert asyncio.run(go()) is False
-    assert asyncio.run(go(thinking=True)) is True
+    assert asyncio.run(go()) is True
+    assert asyncio.run(go(thinking=False)) is False

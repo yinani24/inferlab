@@ -133,7 +133,7 @@ args = ["--speculative-config",
         '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2}']
 gpus = 1
 workloads = ["repeat"]
-note = "guess next tokens by copying from the prompt; needs thinking off"
+note = "guess next tokens by copying from the prompt; weak while the model is thinking"
 
 [kaggle.variants.no_prefix_tp1]
 engine = "vllm"

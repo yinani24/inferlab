@@ -1,4 +1,9 @@
-# Decode attention kernels
+# Decode kernels
+
+Two parts: decode **attention** in Metal (Apple M4, below) and the decode
+**matmul** in CUDA (NVIDIA T4, [further down](#cuda-decode-matmul-on-t4)).
+
+## Decode attention (Metal)
 
 The hot loop of LLM decoding: one new token per sequence attends to that
 sequence's whole KV cache. It does ~1 FLOP per byte, so it is purely
@@ -61,5 +66,72 @@ Once you're at the bandwidth ceiling, the only lever left is **moving fewer byte
   production (`fp8_e4m3` KV).
 - **Paged KV cache:** the same kernel, reading through a block table the way
   vLLM's PagedAttention does. It adds indirection but avoids wasted memory.
-- **Port to CUDA:** the same ladder on an H100 over Modal, with warps instead
-  of simdgroups, so the M4 and H100 numbers can be compared.
+- **Port to CUDA:** the decode *matmul* is ported first (below); attention next.
+
+## CUDA: decode matmul on T4
+
+Most of a decode step is not attention: it is the linear layers, where each
+weight matrix (N outputs × K inputs) multiplies the B tokens of the batch.
+Every weight is read once per step and used for only B multiply-adds, so the
+step costs weight bytes / bandwidth, **unless the arithmetic per weight gets too
+expensive**. That is what happens with 4-bit weights: vLLM's AWQ run on the T4
+reached only 53% of peak bandwidth against 68% for fp16, because the GPU must
+unpack every 4-bit weight to fp16 before multiplying. These kernels make that
+cost visible and remove it.
+
+```bash
+make kernels-test          # CPU reference + bit-trick tests (any machine)
+make cuda-bench            # on an NVIDIA GPU: verify + time, writes results/kernels-cuda-T4.md
+make kaggle-cuda-notebook  # same thing as a Kaggle notebook (notebooks/kaggle_cuda_t4.ipynb)
+```
+
+Status: written, compiles in CI (`nvidia/cuda` container, no GPU), **not yet run
+on a GPU**. No numbers yet.
+
+### Files
+
+```
+common/gemv_ref.hpp      formats (fp16, w4, w8a8), quantizers, CPU reference, Qwen3-4B shapes
+tests/test_gemv_ref.cpp  half conversion, the 0x6400 trick, nibble order, quantization error
+cuda/gemv_kernels.cuh    the kernels
+cuda/bench_gemv.cu       host: build weights, verify vs CPU, time with cold L2, report
+```
+
+### The ladder
+
+| Kernel | Idea | What it should teach |
+|---|---|---|
+| `fp16_v0_naive` | one thread per row | uncoalesced loads: a warp touches 32 rows K×2 bytes apart |
+| `fp16_v1_warp` | one warp per row, 16-byte loads, `__ldcs` | coalescing gets close to the ceiling at B=1 |
+| `fp16_v2_rows4` | one warp per 4 rows | at B=8, re-reading activations from cache costs more than the weights |
+| `w4_v0_simple` | shift, mask, int→float, subtract, multiply per weight | ~5 instructions of unpacking per weight: does a T4 keep up? |
+| `w4_v1_fast` | `(w >> 4p) & 0x000F000F \| 0x64006400` → two fp16 `1024+q` in one instruction, then `hsub2`, `hmul2` | ~1.5 instructions per weight, shared by all B tokens, 2-wide half2 math |
+| `w4_v2_rows4` | v1 + 4 rows per warp | |
+| `w8a8_v0_dp4a` | int8 × int8, `__dp4a` = 4 multiply-adds per instruction | integer math: no unpacking, half the bytes of fp16 |
+| `w8a8_v1_rows4` | v0 + 4 rows per warp | |
+
+Two tricks carry the 4-bit kernel:
+
+- **Magic number:** the fp16 number 1024.0 is `0x6400`, and at 1024 the
+  mantissa's last bit is worth exactly 1. OR-ing a 4-bit q into the low bits
+  gives exactly 1024 + q. Subtracting 1024 + zero is exact, so one multiply by the
+  scale finishes the dequant. Tested on the CPU in `test_gemv_ref`.
+- **Interleaved nibbles:** weights are packed in order 0,2,4,6,1,3,5,7 inside each
+  32-bit word (as AWQ does). The mask `0x000F000F` then lifts weights (2i, 2i+1)
+  into the two halves of a `half2`, lined up with a plain `half2` of activations.
+  The shuffle is paid once, offline, when the weights are packed.
+
+The bench adds up one full Qwen3-4B decode step (36 layers + `lm_head`) per
+format. Comparing that with vLLM's 37.4 ms (fp16) and 15.9 ms (AWQ) per token
+splits vLLM's time into matmul and everything else.
+
+### What's not here yet
+
+- **Tensor cores.** T4 has fp16 (65 TFLOPS), int8 (130 TOPS) and int4 (260 TOPS)
+  tensor cores. At B ≤ 8 the matmul is memory-bound, so CUDA cores suffice.
+  For prefill (hundreds of tokens at once: compute-bound, the TTFT part) the
+  int8 path through `mma.sync` is the way to beat fp16 math.
+- **W4A8:** 4-bit weights unpacked straight to int8 and multiplied with `dp4a` or
+  int8 tensor cores: fewest bytes *and* integer math (the QServe idea).
+- **Fusion:** gate and up projections are fused already (one matmul); fusing the
+  SiLU activation and the quantization of the next layer's input saves passes.
