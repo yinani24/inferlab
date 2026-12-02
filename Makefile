@@ -4,7 +4,7 @@ VARIANTS ?= bf16,fp8,fp8_kv
 GPU ?= H100
 WORKLOAD ?= chat
 
-.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench
+.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench kaggle-notebook
 
 setup:            ## create venv and install everything
 	python3 -m venv $(VENV)
@@ -74,3 +74,7 @@ kernels-test: $(KB)/test_ref   ## C++ reference self-tests
 
 kernels-bench: $(KB)/bench_metal   ## run + verify every Metal kernel, write results table
 	./$(KB)/bench_metal --md results/kernels-metal-M4.md
+
+# ---------------------------------------------------------------- Kaggle (free T4 GPUs)
+kaggle-notebook:   ## regenerate notebooks/kaggle_vllm_t4.ipynb from the current bench code
+	$(BIN)/python notebooks/build_kaggle.py

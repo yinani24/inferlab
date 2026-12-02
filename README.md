@@ -25,6 +25,19 @@ about 95%+ of the measured memory-bandwidth ceiling.
 make kernels-test && make kernels-bench
 ```
 
+## Free GPUs: Kaggle notebook
+
+[`notebooks/kaggle_vllm_t4.ipynb`](notebooks/kaggle_vllm_t4.ipynb) serves Qwen3-4B
+with vLLM on Kaggle's free T4s (no credit card) and benchmarks: fp16 on one T4,
+tensor parallel across two T4s, n-gram speculative decoding, 4-bit AWQ.
+
+1. kaggle.com → *Create* → *New Notebook* → *File* → *Import Notebook* → upload the `.ipynb`
+2. *Session options*: Accelerator **GPU T4 x2**, Internet **On** (phone-verified account)
+3. *Run All*; download `results/` from the Output tab
+
+The notebook embeds the benchmark code, so Kaggle never needs access to this repo.
+After changing `bench.py`, run `make kaggle-notebook` to refresh it.
+
 ## Serve a model on Modal
 
 A live OpenAI-compatible endpoint, built from any `[cloud]` variant:
