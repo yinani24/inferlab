@@ -41,7 +41,22 @@ T4 facts for reading the numbers: 16 GB memory, **320 GB/s**, 65 TFLOPS fp16,
 no bf16 and no fp8, so the model runs in fp16. The two T4s are linked by PCIe,
 not NVLink, so tensor parallelism pays a real communication cost.
 """),
-    code("!nvidia-smi --query-gpu=index,name,memory.total --format=csv"),
+    code('''
+# Fail fast: without a GPU and internet nothing below can work.
+import shutil, subprocess, urllib.request
+problems = []
+if not shutil.which("nvidia-smi"):
+    problems.append("no GPU: Session options -> Accelerator -> GPU T4 x2")
+try:
+    urllib.request.urlopen("https://pypi.org/simple/vllm/", timeout=10)
+except Exception:
+    problems.append("no internet: Session options -> Internet -> On")
+if problems:
+    raise SystemExit("Not ready:\\n- " + "\\n- ".join(problems) +
+                     "\\nBoth need a phone-verified Kaggle account (Settings -> Phone verification).")
+print(subprocess.run(["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv"],
+                     capture_output=True, text=True).stdout)
+'''),
     md("## 1. Install vLLM (~3-5 min)"),
     code("!pip install -q vllm httpx 2>&1 | tail -3\n!python -c \"import vllm; print('vLLM', vllm.__version__)\""),
     md("## 2. Benchmark code (same as `src/inferlab/bench.py` in the repo)"),

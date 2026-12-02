@@ -6,3 +6,5 @@ __pycache__/
 .pytest_cache/
 .env
 kernels/build/
+notebooks/kaggle_run/
+notebooks/kaggle_out/
