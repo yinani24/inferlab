@@ -1,8 +1,13 @@
 {
-  "label": "4bit",
   "model": "mlx-community/Qwen3-1.7B-bf16 (4bit)",
   "workload": "chat",
   "max_tokens": 128,
+  "variant": "4bit",
+  "device": "M4",
+  "gpus": 1,
+  "peak_gbs": 120,
+  "weights_gb": 0.97,
+  "thinking": true,
   "rows": [
     {
       "concurrency": 1,

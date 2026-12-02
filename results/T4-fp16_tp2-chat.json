@@ -1,8 +1,17 @@
 {
-  "label": "fp16_tp2",
   "model": "Qwen/Qwen3-4B",
   "workload": "chat",
   "max_tokens": 256,
+  "variant": "fp16_tp2",
+  "device": "T4",
+  "gpus": 2,
+  "peak_gbs": 320,
+  "weights_gb": 4.1,
+  "args": [
+    "--tensor-parallel-size",
+    "2"
+  ],
+  "thinking": true,
   "rows": [
     {
       "concurrency": 1,

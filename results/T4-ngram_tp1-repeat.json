@@ -1,8 +1,17 @@
 {
-  "label": "ngram_tp1",
   "model": "Qwen/Qwen3-4B",
   "workload": "repeat",
   "max_tokens": 256,
+  "variant": "ngram_tp1",
+  "device": "T4",
+  "gpus": 1,
+  "peak_gbs": 320,
+  "weights_gb": 8.12,
+  "args": [
+    "--speculative-config",
+    "{\"method\": \"ngram\", \"num_speculative_tokens\": 4, \"prompt_lookup_max\": 4, \"prompt_lookup_min\": 2}"
+  ],
+  "thinking": true,
   "rows": [
     {
       "concurrency": 1,

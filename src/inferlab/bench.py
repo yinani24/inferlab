@@ -8,15 +8,17 @@ Usage:
   inferlab-bench --url http://127.0.0.1:8080 --model <name> --concurrency 1,4,16
   inferlab-bench ... --workload repeat      # favours n-gram speculative decoding
   inferlab-bench ... --workload shared      # long shared system prompt (prefix caching)
+
+Thinking is off by default (chat_template_kwargs.enable_thinking=false): Qwen3
+otherwise writes reasoning first, which changes what the workloads measure.
 """
 import argparse
 import asyncio
 import json
+import os
 import random
 import statistics
 import time
-
-import os
 
 import httpx
 
@@ -52,10 +54,11 @@ def make_messages(workload, prompt_words, rng):
     return [{"role": "user", "content": user}]
 
 
-async def one_request(client, url, model, messages, max_tokens):
+async def one_request(client, url, model, messages, max_tokens, thinking=False):
     body = {"model": model, "messages": messages, "max_tokens": max_tokens,
             "temperature": 0, "stream": True,
             "stream_options": {"include_usage": True},
+            "chat_template_kwargs": {"enable_thinking": thinking},  # vLLM, SGLang, mlx_lm
             "ignore_eos": True}  # vLLM extension: fixes output length
     t0 = time.perf_counter()
     ttft, chunks, usage_tokens = None, 0, None
@@ -102,7 +105,8 @@ async def run_level(url, model, conc, n_requests, args):
         async def worker():
             async with sem:
                 msgs = make_messages(args.workload, args.prompt_words, rng)
-                return await one_request(client, url, model, msgs, args.max_tokens)
+                return await one_request(client, url, model, msgs, args.max_tokens,
+                                         getattr(args, "thinking", False))
         t0 = time.perf_counter()
         res = await asyncio.gather(*[worker() for _ in range(n_requests)])
         wall = time.perf_counter() - t0
@@ -126,7 +130,7 @@ async def sweep(args):
     # warm-up: compiles kernels / CUDA graphs, fills caches
     async with httpx.AsyncClient(timeout=900, headers=auth_headers(args)) as c:  # 900s: cold start
         await one_request(c, args.url, args.model,
-                          make_messages(args.workload, 64, random.Random(9)), 16)
+                          make_messages(args.workload, 64, random.Random(9)), 16, args.thinking)
     out = []
     for c in levels:
         n = max(args.min_requests, 2 * c)
@@ -148,13 +152,20 @@ def main(argv=None):
     p.add_argument("--prompt-words", type=int, default=400)
     p.add_argument("--max-tokens", type=int, default=256)
     p.add_argument("--workload", choices=["chat", "repeat", "shared"], default="chat")
-    p.add_argument("--label", default="run")
+    p.add_argument("--thinking", action="store_true", help="let reasoning models think first")
+    p.add_argument("--variant", "--label", dest="variant", default="run")
+    p.add_argument("--device", default=None, help="e.g. T4, M4; groups the results tables")
+    p.add_argument("--gpus", type=int, default=1)
+    p.add_argument("--peak-gbs", type=float, default=None, help="device memory bandwidth")
+    p.add_argument("--weights-gb", type=float, default=None, help="weight bytes per GPU")
     p.add_argument("--out", default=None)
     args = p.parse_args(argv)
     args.url = args.url.rstrip("/")
     rows = asyncio.run(sweep(args))
-    result = {"label": args.label, "model": args.model, "workload": args.workload,
-              "max_tokens": args.max_tokens, "rows": rows}
+    result = {"variant": args.variant, "device": args.device, "gpus": args.gpus,
+              "model": args.model, "workload": args.workload, "max_tokens": args.max_tokens,
+              "thinking": args.thinking, "peak_gbs": args.peak_gbs,
+              "weights_gb": args.weights_gb, "rows": rows}
     if args.out:
         with open(args.out, "w") as f:
             json.dump(result, f, indent=2)

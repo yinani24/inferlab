@@ -1,8 +1,17 @@
 {
-  "label": "awq_tp1",
   "model": "Qwen/Qwen3-4B-AWQ",
   "workload": "chat",
   "max_tokens": 256,
+  "variant": "awq_tp1",
+  "device": "T4",
+  "gpus": 1,
+  "peak_gbs": 320,
+  "weights_gb": 2.68,
+  "args": [
+    "--quantization",
+    "awq"
+  ],
+  "thinking": true,
   "rows": [
     {
       "concurrency": 1,

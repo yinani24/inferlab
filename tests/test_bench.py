@@ -19,8 +19,10 @@ class FakeOpenAI(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+    bodies = []
+
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        FakeOpenAI.bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
@@ -81,3 +83,15 @@ def test_auth_header(monkeypatch):
     assert bench.auth_headers(SimpleNamespace(api_key="k")) == {"Authorization": "Bearer k"}
     monkeypatch.setenv("INFERLAB_API_KEY", "env")
     assert bench.auth_headers(SimpleNamespace()) == {"Authorization": "Bearer env"}
+
+
+def test_thinking_off_by_default(url):
+    import httpx
+
+    async def go(**kw):
+        async with httpx.AsyncClient() as c:
+            await bench.one_request(c, url, "m", [{"role": "user", "content": "hi"}], 10, **kw)
+        return FakeOpenAI.bodies[-1]["chat_template_kwargs"]["enable_thinking"]
+
+    assert asyncio.run(go()) is False
+    assert asyncio.run(go(thinking=True)) is True

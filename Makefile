@@ -4,7 +4,7 @@ VARIANTS ?= bf16,fp8,fp8_kv
 GPU ?= H100
 WORKLOAD ?= chat
 
-.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench kaggle-notebook
+.PHONY: setup test local cloud compare results modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench kaggle-notebook
 
 setup:            ## create venv and install everything
 	python3 -m venv $(VENV)
@@ -51,8 +51,11 @@ bench-remote:     ## benchmark a live endpoint from this Mac: make bench-remote 
 	  --concurrency 1,8,32,128 --max-tokens 256 --label remote-$(VARIANT) \
 	  --out results/remote-$(VARIANT)-chat.json
 
-compare:          ## table of every result file
+compare:          ## print tables of every result file
 	$(BIN)/inferlab-compare results/*.json
+
+results:          ## rebuild results/README.md from the result files
+	$(BIN)/inferlab-compare results/*.json --md results/README.md
 
 clean-logs:
 	rm -rf logs
