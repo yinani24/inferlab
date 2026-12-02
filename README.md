@@ -15,6 +15,16 @@ make cloud VARIANTS=bf16,fp8,fp8_kv GPU=H100
 make compare      # table of every result in results/
 ```
 
+## C++ kernels
+
+[`kernels/`](kernels/README.md): decode attention written in C++ (CPU reference)
+and Metal (GPU), optimized step by step from 6 GB/s to ~104 GB/s on an M4,
+about 95%+ of the measured memory-bandwidth ceiling.
+
+```bash
+make kernels-test && make kernels-bench
+```
+
 ## Serve a model on Modal
 
 A live OpenAI-compatible endpoint, built from any `[cloud]` variant:
@@ -49,6 +59,7 @@ src/inferlab/
   modal_serve.py          live endpoint: engine behind a public URL + API key
   compare.py              side-by-side table
 tests/                    timing math vs a fake server; every variant builds
+kernels/                  C++ reference + Metal decode-attention kernels
 results/                  JSON per run: <device>-<variant>-<workload>.json
 ```
 

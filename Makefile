@@ -4,7 +4,7 @@ VARIANTS ?= bf16,fp8,fp8_kv
 GPU ?= H100
 WORKLOAD ?= chat
 
-.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote
+.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench
 
 setup:            ## create venv and install everything
 	python3 -m venv $(VENV)
@@ -56,3 +56,21 @@ compare:          ## table of every result file
 
 clean-logs:
 	rm -rf logs
+
+# ---------------------------------------------------------------- C++ / Metal kernels
+KB := kernels/build
+CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Ikernels/common
+
+$(KB)/test_ref: kernels/tests/test_ref.cpp kernels/common/attention_ref.hpp
+	@mkdir -p $(KB)
+	clang++ $(CXXFLAGS) $< -o $@
+
+$(KB)/bench_metal: kernels/metal/bench_metal.mm kernels/common/attention_ref.hpp
+	@mkdir -p $(KB)
+	clang++ $(CXXFLAGS) -fobjc-arc $< -framework Metal -framework Foundation -o $@
+
+kernels-test: $(KB)/test_ref   ## C++ reference self-tests
+	./$(KB)/test_ref
+
+kernels-bench: $(KB)/bench_metal   ## run + verify every Metal kernel, write results table
+	./$(KB)/bench_metal --md results/kernels-metal-M4.md
