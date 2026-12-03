@@ -85,8 +85,40 @@ make cuda-bench            # on an NVIDIA GPU: verify + time, writes results/ker
 make kaggle-cuda-notebook  # same thing as a Kaggle notebook (notebooks/kaggle_cuda_t4.ipynb)
 ```
 
-Status: written, compiles in CI (`nvidia/cuda` container, no GPU), **not yet run
-on a GPU**. No numbers yet.
+Measured on a Kaggle T4: [`results/kernels-cuda-T4.md`](../results/kernels-cuda-T4.md)
+(every kernel, shape and batch; all 180 runs match the CPU reference). CI
+compiles the CUDA code in the `nvidia/cuda` container (no GPU there).
+
+### Results: one Qwen3-4B decode step, matmuls only (T4)
+
+Best kernel per layer, summed over 36 layers + `lm_head` (kept in fp16, as vLLM
+does). Floor = bytes / measured ceiling (277 GB/s, 87% of the 320 GB/s spec).
+
+| format | 1 user | 4 users | 8 users |
+|---|---|---|---|
+| fp16 | 29.7 ms (98% of floor) | 31.5 ms (93%) | 34.2 ms (85%) |
+| 4-bit, CUDA cores only (`w4_v0`-`v2`) | 11.4 ms (85%) | 22.8 ms (43%) | 35.1 ms (28%) |
+| **4-bit with tensor cores (`w4_v3`/`v4`)** | 11.7 ms (83%) | **13.1 ms (75%)** | **13.7 ms (72%)** |
+| int8 (`dp4a`) | 16.9 ms (95%) | 17.7 ms (90%) | 19.3 ms (83%) |
+
+What the ladder showed:
+
+1. **Coalescing is 15x** (`fp16_v0` → `v1`): one warp per row reaches 95-99%
+   of the ceiling at 1 user.
+2. **The cheaper 4-bit unpack changed nothing on its own** (`w4_v0` = `w4_v1`).
+   Memory waits and activation re-reads were the limit; 4 rows per warp
+   (`w4_v2`) doubled the speed.
+3. **4-bit collapses with batch on CUDA cores.** A 4-bit weight is a quarter of
+   the bytes but still needs one multiply-add per user, so at 8 users the GPU
+   runs out of arithmetic before bandwidth: 35 ms, no better than fp16.
+4. **Tensor cores fix it** (`w4_v3_mma`): 8 users cost about the same as 1, so 4-bit
+   at 8 users is 2.6x faster than before and 2.5x faster than fp16.
+5. **Longer contiguous reads per row** (`v4_mma_wide`) gain another 5-10%.
+6. For fp16 at 1 user, plain CUDA cores (`fp16_v1`) beat tensor cores: there
+   is no math to save, only bytes.
+
+For fp16, these matmuls take 29.7 ms of the 37.4 ms per token vLLM measured: about
+7.7 ms of each step is attention, norms, sampling and scheduling.
 
 ### Files
 
@@ -107,6 +139,8 @@ cuda/bench_gemv.cu       host: build weights, verify vs CPU, time with cold L2, 
 | `w4_v0_simple` | shift, mask, int→float, subtract, multiply per weight | ~5 instructions of unpacking per weight: does a T4 keep up? |
 | `w4_v1_fast` | `(w >> 4p) & 0x000F000F \| 0x64006400` → two fp16 `1024+q` in one instruction, then `hsub2`, `hmul2` | ~1.5 instructions per weight, shared by all B tokens, 2-wide half2 math |
 | `w4_v2_rows4` | v1 + 4 rows per warp | |
+| `fp16_v3_mma`, `w4_v3_mma` | tensor cores (`mma.sync` m16n8k8): 8 tokens per instruction, 4 warps split K | batches > 1 without more arithmetic per weight |
+| `fp16_v4_mma_wide`, `w4_v4_mma_wide` | v3 with 2x / 4x longer contiguous reads per row (w4: one 128-weight group per step) | |
 | `w8a8_v0_dp4a` | int8 × int8, `__dp4a` = 4 multiply-adds per instruction | integer math: no unpacking, half the bytes of fp16 |
 | `w8a8_v1_rows4` | v0 + 4 rows per warp | |
 
@@ -127,10 +161,12 @@ splits vLLM's time into matmul and everything else.
 
 ### What's not here yet
 
-- **Tensor cores.** T4 has fp16 (65 TFLOPS), int8 (130 TOPS) and int4 (260 TOPS)
-  tensor cores. At B ≤ 8 the matmul is memory-bound, so CUDA cores suffice.
-  For prefill (hundreds of tokens at once: compute-bound, the TTFT part) the
-  int8 path through `mma.sync` is the way to beat fp16 math.
+- **4-bit tensor-core kernel at 72-75% of floor.** The short `qkv_proj` (K=2560)
+  stays near 55%: each warp's share of K is only 5 steps, so setup and the
+  split-K reduction dominate. Next: fewer warps per row for short K, more rows
+  per warp, double-buffered loads.
+- **int8 tensor cores** (`mma` m8n8k16 s8, 130 TOPS on T4): for prefill (hundreds
+  of tokens at once, compute-bound, the TTFT part) and for int8 at 8+ users.
 - **W4A8:** 4-bit weights unpacked straight to int8 and multiplied with `dp4a` or
   int8 tensor cores: fewest bytes *and* integer math (the QServe idea).
 - **Fusion:** gate and up projections are fused already (one matmul); fusing the
