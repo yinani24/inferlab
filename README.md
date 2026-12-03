@@ -22,9 +22,10 @@ make results      # rebuild results/README.md from every result file
 
 - **Decode attention** in C++ (CPU reference) and Metal, optimized step by step
   from 6 GB/s to ~104 GB/s on an M4, about 95%+ of the measured bandwidth ceiling.
-- **Decode matmul** in CUDA for the T4: fp16, 4-bit (W4A16, with the fast
-  "magic number" unpack) and int8 (W8A8 with `dp4a`), on Qwen3-4B's layer shapes.
-  Compiles in CI; not yet run on a GPU (`make kaggle-cuda-notebook`).
+- **Decode matmul** in CUDA for the T4: fp16, 4-bit (W4A16) and int8 (W8A8) on
+  Qwen3-4B's layer shapes. fp16 reaches 98% of the bandwidth floor at 1 user;
+  moving the 4-bit math onto tensor cores makes 8 users 2.6x faster (35.1 → 13.7 ms
+  of matmuls per decode step). Runs on Kaggle: `make kaggle-cuda-notebook`.
 
 ```bash
 make kernels-test && make kernels-bench   # CPU tests + Metal (Mac)

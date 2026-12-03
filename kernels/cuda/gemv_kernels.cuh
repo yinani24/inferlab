@@ -11,6 +11,8 @@
 //          v2 rows4        v1 + 4 rows per warp
 //   w8a8   v0 dp4a         int8 x int8, 4 multiply-adds per __dp4a instruction
 //          v1 rows4        v0 + 4 rows per warp
+//   fp16 / w4  v3 mma      tensor cores do the multiply-adds (fixes batches > 1)
+//              v4 mma_wide v3 with 2x (fp16) / 4x (w4) longer contiguous reads per row
 //
 // Every kernel: 128 threads per block = 4 warps; each warp owns R rows; the
 // lanes of a warp split K, then add their partial sums with warp shuffles.
@@ -259,6 +261,167 @@ w8a8_dp4a(const int8_t* __restrict__ W, const float* __restrict__ wscale,
             if (lane == 0 && row0 + r < N)
                 y[size_t(b) * N + row0 + r] = float(s) * wscale[row0 + r] * xscale[b];
         }
+}
+
+// ---------------------------------------------------------------- tensor cores
+// v3: hand the multiply-adds to the tensor cores. One mma.sync.m16n8k8 (sm_75)
+// multiplies a 16x8 tile of W (16 rows, 8 k) by an 8x8 tile of x (8 k, 8
+// tokens) into a 16x8 tile of y: 1024 multiply-adds in one warp instruction.
+// Batches smaller than 8 pad the token side with zeros; that wasted math is
+// free because the kernel waits on memory anyway.
+//
+// Fragment layout (PTX ISA, m16n8k8 .f16): lane = 4*g + t (g = 0..7, t = 0..3)
+//   A: a0 = W[row g][k 2t, 2t+1], a1 = W[row g+8][k 2t, 2t+1]
+//   B: b0 = x[k 2t, 2t+1][token g]
+//   C: c0,c1 = y[row g][token 2t, 2t+1], c2,c3 = y[row g+8][token 2t, 2t+1]
+// The 8 k values of one mma may be any 8 columns, as long as A and B agree.
+// So each thread loads 8 *consecutive* k (one 16-byte load, coalesced across
+// t) and feeds pair p of them to mma step p: step p covers k = 8t + 2p, +1.
+//
+// Each block owns 16*MT rows; its 4 warps split K and add their partial tiles
+// through shared memory at the end (split-K), which keeps enough blocks in
+// flight for the short 2560-row matrices.
+__device__ __forceinline__ void mma_m16n8k8(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(b0));
+}
+
+__device__ __forceinline__ uint32_t as_u32(half2 h) {
+    uint32_t u;
+    memcpy(&u, &h, 4);
+    return u;
+}
+
+// Sum the 4 warps' C fragments and store tokens < B.
+template <int B, int MT>
+__device__ __forceinline__ void splitk_store(const float (&c)[MT][4], float* __restrict__ y,
+                                             int N, int row_base) {
+    __shared__ float red[WARPS_PER_BLOCK][MT][4][32];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) red[warp][m][i][lane] = c[m][i];
+    __syncthreads();
+    if (warp != 0) return;
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float s = 0.f;
+#pragma unroll
+            for (int w = 0; w < WARPS_PER_BLOCK; ++w) s += red[w][m][i][lane];
+            const int row = row_base + 16 * m + g + (i >= 2 ? 8 : 0);
+            const int tok = 2 * t + (i & 1);
+            if (row < N && tok < B) y[size_t(tok) * N + row] = s;
+        }
+}
+
+// V = 16-byte loads per thread per row per step (1: 32 k per step, 2: 64 k).
+template <int B, int MT, int V>
+__global__ void __launch_bounds__(THREADS)
+fp16_mma(const half* __restrict__ W, const half* __restrict__ x, float* __restrict__ y, int N, int K) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int row_base = blockIdx.x * 16 * MT;
+    float c[MT][4] = {};
+    const uint4 zero = make_uint4(0, 0, 0, 0);
+#pragma unroll 2
+    for (int kc = warp; kc < K / (32 * V); kc += WARPS_PER_BLOCK) {
+        const size_t k0 = size_t(kc) * 32 * V + 8 * V * t;  // this thread's 8V consecutive k
+        uint4 xv[V], lo[MT][V], hi[MT][V];
+#pragma unroll
+        for (int v = 0; v < V; ++v)
+            xv[v] = g < B ? *reinterpret_cast<const uint4*>(x + size_t(g) * K + k0 + 8 * v) : zero;
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const int r0 = row_base + 16 * m + g, r1 = r0 + 8;
+#pragma unroll
+            for (int v = 0; v < V; ++v) {
+                lo[m][v] = r0 < N ? __ldcs(reinterpret_cast<const uint4*>(W + size_t(r0) * K + k0) + v) : zero;
+                hi[m][v] = r1 < N ? __ldcs(reinterpret_cast<const uint4*>(W + size_t(r1) * K + k0) + v) : zero;
+            }
+        }
+#pragma unroll
+        for (int v = 0; v < V; ++v)
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+#pragma unroll
+                for (int m = 0; m < MT; ++m)
+                    mma_m16n8k8(c[m], word_of(lo[m][v], p), word_of(hi[m][v], p), word_of(xv[v], p));
+    }
+    splitk_store<B, MT>(c, y, N, row_base);
+}
+
+// 4-bit weights into tensor cores. Each thread loads WPT words (8*WPT weights)
+// per row per step: WPT = 2 -> the 4 threads of a row read 32 contiguous bytes;
+// WPT = 4 -> 64 bytes, and a step covers exactly one 128-weight quantization
+// group. It unpacks them with the magic-number trick into exactly the half2
+// pairs its A fragment needs, and the tensor core does all B tokens at once.
+template <int WPT>
+__device__ __forceinline__ void load_words(const uint32_t* p, uint32_t (&w)[WPT]) {
+    if constexpr (WPT == 4) {
+        const uint4 v = __ldcs(reinterpret_cast<const uint4*>(p));
+        w[0] = v.x; w[1] = v.y; w[2] = v.z; w[3] = v.w;
+    } else {
+        const uint2 v = __ldcs(reinterpret_cast<const uint2*>(p));
+        w[0] = v.x; w[1] = v.y;
+    }
+}
+
+template <int B, int MT, int WPT>
+__global__ void __launch_bounds__(THREADS)
+w4_mma(const uint32_t* __restrict__ qw, const half* __restrict__ scales,
+       const uint8_t* __restrict__ zeros, const half* __restrict__ x, float* __restrict__ y,
+       int N, int K) {
+    static_assert(WPT == 2 || WPT == 4, "2 or 4 words per thread");
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int row_base = blockIdx.x * 16 * MT;
+    const int G = K / 128;
+    float c[MT][4] = {};
+    const uint4 zero4 = make_uint4(0, 0, 0, 0);
+#pragma unroll 2
+    for (int kc = warp; kc < K / (32 * WPT); kc += WARPS_PER_BLOCK) {
+        const size_t kstep = size_t(kc) * 32 * WPT;
+        const size_t k0 = kstep + 8 * WPT * t;  // this thread's 8*WPT consecutive k
+        const int grp = int(kstep / 128);       // a step never crosses a group boundary
+        uint4 xv[WPT];
+#pragma unroll
+        for (int w = 0; w < WPT; ++w)
+            xv[w] = g < B ? *reinterpret_cast<const uint4*>(x + size_t(g) * K + k0 + 8 * w) : zero4;
+        uint32_t wq[MT][2][WPT];
+        half2 s2[MT][2], z2[MT][2];
+#pragma unroll
+        for (int m = 0; m < MT; ++m)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {  // h = 0: row g, h = 1: row g + 8
+                const int r = row_base + 16 * m + g + 8 * h;
+                const int rr = r < N ? r : 0;  // out-of-range rows: read row 0, never stored
+                load_words<WPT>(qw + size_t(rr) * (K / 8) + k0 / 8, wq[m][h]);
+                const size_t gi = size_t(rr) * G + grp;
+                s2[m][h] = __half2half2(scales[gi]);
+                z2[m][h] = __half2half2(__int2half_rn(1024 + zeros[gi]));
+            }
+#pragma unroll
+        for (int w = 0; w < WPT; ++w)
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const uint32_t b0 = word_of(xv[w], p);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    uint32_t a[2];
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const uint32_t u = ((wq[m][h][w] >> (4 * p)) & 0x000F000Fu) | 0x64006400u;
+                        a[h] = as_u32(__hmul2(__hsub2(as_half2(u), z2[m][h]), s2[m][h]));
+                    }
+                    mma_m16n8k8(c[m], a[0], a[1], b0);
+                }
+            }
+    }
+    splitk_store<B, MT>(c, y, N, row_base);
 }
 
 // Per-token symmetric int8 quantization of the activations (one block per
