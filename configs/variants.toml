@@ -1,6 +1,14 @@
 # Every experiment is one variant: an engine plus the flags that differ from baseline.
 # Add a variant here; no code changes needed.
 
+# Peak memory bandwidth per device, for "% of peak" in results/README.md.
+[hardware]
+M4 = { bandwidth_gbs = 120 }
+T4 = { bandwidth_gbs = 320 }
+L4 = { bandwidth_gbs = 300 }
+A100 = { bandwidth_gbs = 2039 }
+H100 = { bandwidth_gbs = 3350 }
+
 [cloud]
 model = "Qwen/Qwen3-8B"
 max_model_len = 8192
@@ -78,3 +86,58 @@ note = "int8 weights + group scales (M4 has no FP8 math)"
 [local.variants.4bit]
 bits = 4
 note = "int4 weights + group scales"
+
+# Kaggle's free "GPU T4 x2": notebooks/build_kaggle.py turns this into the notebook.
+# T4 has no bf16 or fp8, so everything runs in fp16 or 4-bit.
+[kaggle]
+device = "T4"
+model = "Qwen/Qwen3-4B"
+max_model_len = 4096
+base_args = ["--dtype", "half"]
+# concurrency levels per workload; each server is benchmarked on all its workloads
+concurrency = { chat = "1,8,32,64", repeat = "1,8", shared = "1,8,32" }
+
+[kaggle.variants.fp16_tp1]
+engine = "vllm"
+args = []
+gpus = 1
+workloads = ["chat", "repeat", "shared"]
+note = "baseline: fp16 on one T4"
+
+[kaggle.variants.fp16_tp2]
+engine = "vllm"
+args = ["--tensor-parallel-size", "2"]
+gpus = 2
+workloads = ["chat"]
+note = "model split across both T4s; all-reduce over PCIe after every layer"
+
+[kaggle.variants.awq_tp1]
+engine = "vllm"
+model = "Qwen/Qwen3-4B-AWQ"
+args = ["--quantization", "awq"]
+gpus = 1
+workloads = ["chat"]
+note = "4-bit weights: ~1/3 the bytes per decode step"
+
+[kaggle.variants.awq_dp2]
+engine = "vllm"
+model = "Qwen/Qwen3-4B-AWQ"
+args = ["--quantization", "awq", "--data-parallel-size", "2"]
+gpus = 2
+workloads = ["chat"]
+note = "two independent copies, one per T4: no cross-GPU traffic"
+
+[kaggle.variants.ngram_tp1]
+engine = "vllm"
+args = ["--speculative-config",
+        '{"method": "ngram", "num_speculative_tokens": 4, "prompt_lookup_max": 4, "prompt_lookup_min": 2}']
+gpus = 1
+workloads = ["repeat"]
+note = "guess next tokens by copying from the prompt; weak while the model is thinking"
+
+[kaggle.variants.no_prefix_tp1]
+engine = "vllm"
+args = ["--no-enable-prefix-caching"]
+gpus = 1
+workloads = ["shared"]
+note = "prefix cache off: every request re-reads the shared system prompt"

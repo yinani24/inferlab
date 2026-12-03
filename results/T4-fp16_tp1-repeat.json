@@ -1,0 +1,38 @@
+{
+  "model": "Qwen/Qwen3-4B",
+  "workload": "repeat",
+  "max_tokens": 256,
+  "variant": "fp16_tp1",
+  "device": "T4",
+  "gpus": 1,
+  "peak_gbs": 320,
+  "weights_gb": 8.12,
+  "args": [],
+  "thinking": true,
+  "rows": [
+    {
+      "concurrency": 1,
+      "requests": 8,
+      "output_tok_s": 25.887629233950037,
+      "per_user_tok_s": 26.014165885077126,
+      "ttft_p50_ms": 73.68090900013158,
+      "ttft_p90_ms": 75.29334200012272,
+      "tpot_p50_ms": 38.3228662627445,
+      "tpot_p90_ms": 40.79708227058843,
+      "e2e_p50_s": 9.84580317599989,
+      "avg_out_tokens": 256.0
+    },
+    {
+      "concurrency": 8,
+      "requests": 16,
+      "output_tok_s": 156.40655133885232,
+      "per_user_tok_s": 19.859206438428835,
+      "ttft_p50_ms": 264.9372079999921,
+      "ttft_p90_ms": 279.0502699999706,
+      "tpot_p50_ms": 50.36888616862723,
+      "tpot_p90_ms": 50.762258152940824,
+      "e2e_p50_s": 13.10427821899998,
+      "avg_out_tokens": 256.0
+    }
+  ]
+}

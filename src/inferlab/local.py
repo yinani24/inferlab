@@ -56,6 +56,7 @@ def main(argv=None):
     for d in (models_dir, results_dir, logs_dir):
         d.mkdir(exist_ok=True)
     dev = device_name()
+    peak = config.load()["hardware"].get(dev, {}).get("bandwidth_gbs")
     written = []
     for name, v in config.pick(local, args.variants).items():
         model_path = ensure_model(local, name, v, models_dir)
@@ -64,13 +65,15 @@ def main(argv=None):
         with server.managed(cmd, f"http://127.0.0.1:{PORT}/v1/models", timeout=300,
                             log_path=logs_dir / f"mlx-{name}.log"):
             print(f"== {name}: {v.get('note', '')}")
+            weights_gb = sum(f.stat().st_size for f in model_path.glob("*.safetensors")) / 1e9
             bench.main(["--url", f"http://127.0.0.1:{PORT}", "--model", str(model_path),
-                        "--label", name, "--concurrency", args.concurrency,
-                        "--workload", args.workload, "--max-tokens", str(args.max_tokens),
-                        "--out", str(out)])
+                        "--variant", name, "--device", dev, "--weights-gb", f"{weights_gb:.2f}",
+                        *(["--peak-gbs", str(peak)] if peak else []),
+                        "--concurrency", args.concurrency, "--workload", args.workload,
+                        "--max-tokens", str(args.max_tokens), "--out", str(out)])
         res = json.loads(out.read_text())  # record the repo id, not this machine's file path
         res["model"] = f"{local['hf_repo']} ({name})"
-        out.write_text(json.dumps(res, indent=2))
+        out.write_text(json.dumps(res, indent=2) + "\n")
         written.append(str(out))
     compare.main(written)
 

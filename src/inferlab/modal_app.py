@@ -58,18 +58,21 @@ def run_sglang(cmd: list, bench_args: list):
 def main(variants: str = "bf16", gpu: str = "H100", workload: str = "chat",
          concurrency: str = "", max_tokens: int = 256):
     from inferlab import compare, config
-    cloud = config.load()["cloud"]
+    cfg = config.load()
+    cloud = cfg["cloud"]
+    peak = cfg["hardware"].get(gpu, {}).get("bandwidth_gbs")
     out_dir = config.ROOT / "results"
     out_dir.mkdir(exist_ok=True)
     written = []
     for name, v in config.pick(cloud, variants).items():  # sequential: first run fills the cache
         cmd = config.server_cmd(v["engine"], cloud["model"], cloud["max_model_len"], v["args"])
-        bench_args = ["--model", cloud["model"], "--label", name, "--workload", workload,
+        bench_args = ["--model", cloud["model"], "--variant", name, "--device", gpu,
+                      *(["--peak-gbs", str(peak)] if peak else []), "--workload", workload,
                       "--concurrency", concurrency or cloud["default_concurrency"],
                       "--max-tokens", str(max_tokens)]
         fn = run_sglang if v["engine"] == "sglang" else run_vllm
         res = fn.with_options(gpu=gpu).remote(cmd, bench_args)
-        res.update(variant=name, engine=v["engine"], args=v["args"], note=v.get("note", ""))
+        res.update(engine=v["engine"], args=v["args"], note=v.get("note", ""))
         path = out_dir / f"{gpu}-{name}-{workload}.json"
         path.write_text(json.dumps(res, indent=2))
         written.append(str(path))

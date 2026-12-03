@@ -1,8 +1,9 @@
 # inferlab
 
 Measure LLM serving performance, change one thing, measure again.
-Runs locally on Apple Silicon (MLX) and on rented GPUs (Modal, per-second billing)
-with vLLM and SGLang. Every experiment is one entry in `configs/variants.toml`.
+Runs locally on Apple Silicon (MLX), on Kaggle's free T4 GPUs (vLLM), and on
+rented GPUs (Modal, vLLM and SGLang). Every experiment is one entry in
+`configs/variants.toml`.
 
 ## Quick start
 
@@ -11,19 +12,36 @@ make setup        # venv + package + MLX + Modal client + pytest
 make test         # unit tests, no GPU needed
 make local        # benchmark bf16 / 8-bit / 4-bit on this Mac
 make modal-login  # one-time, opens browser
-make cloud VARIANTS=bf16,fp8,fp8_kv GPU=H100
-make compare      # table of every result in results/
+make cloud VARIANTS=bf16,fp8,fp8_kv GPU=H100   # needs a payment method on Modal
+make results      # rebuild results/README.md from every result file
 ```
 
 ## C++ kernels
 
-[`kernels/`](kernels/README.md): decode attention written in C++ (CPU reference)
-and Metal (GPU), optimized step by step from 6 GB/s to ~104 GB/s on an M4,
-about 95%+ of the measured memory-bandwidth ceiling.
+[`kernels/`](kernels/README.md):
+
+- **Decode attention** in C++ (CPU reference) and Metal, optimized step by step
+  from 6 GB/s to ~104 GB/s on an M4, about 95%+ of the measured bandwidth ceiling.
+- **Decode matmul** in CUDA for the T4: fp16, 4-bit (W4A16, with the fast
+  "magic number" unpack) and int8 (W8A8 with `dp4a`), on Qwen3-4B's layer shapes.
+  Compiles in CI; not yet run on a GPU (`make kaggle-cuda-notebook`).
 
 ```bash
-make kernels-test && make kernels-bench
+make kernels-test && make kernels-bench   # CPU tests + Metal (Mac)
+make cuda-bench                          # CUDA (NVIDIA GPU)
 ```
+
+## Free GPUs: Kaggle notebook
+
+[`notebooks/kaggle_vllm_t4.ipynb`](notebooks/kaggle_vllm_t4.ipynb) serves Qwen3-4B
+with vLLM on Kaggle's two free T4s (no credit card). It is generated from the
+`[kaggle]` section of `configs/variants.toml`: add a variant there, then
+`make kaggle-notebook`.
+
+1. kaggle.com → *Create* → *New Notebook* → *File* → *Import Notebook* → upload the `.ipynb`
+2. *Session options*: Accelerator **GPU T4 x2**, Internet **On** (phone-verified account)
+3. *Run All*; download `results/` from the Output tab into this repo's `results/`
+4. `make results` rebuilds the tables
 
 ## Serve a model on Modal
 
@@ -49,7 +67,7 @@ For clean engine numbers use `make cloud`, which benchmarks inside the GPU conta
 ## Layout
 
 ```
-configs/variants.toml     experiments: engine + flags (cloud) or bit width (local)
+configs/variants.toml     hardware specs + experiments per target (local, kaggle, cloud)
 src/inferlab/
   bench.py                load generator: TTFT, TPOT, tok/s across concurrency levels
   server.py               start engine subprocess, wait for /v1/models, always stop it
@@ -57,10 +75,11 @@ src/inferlab/
   local.py                Mac runner: download, quantize, serve with mlx_lm, bench
   modal_app.py            GPU runner: engine + bench inside one Modal container
   modal_serve.py          live endpoint: engine behind a public URL + API key
-  compare.py              side-by-side table
-tests/                    timing math vs a fake server; every variant builds
+  compare.py              markdown tables, incl. % of peak memory bandwidth
+notebooks/build_kaggle.py generates the Kaggle notebook from [kaggle]
+tests/                    timing math vs a fake server; tables; every variant builds
 kernels/                  C++ reference + Metal decode-attention kernels
-results/                  JSON per run: <device>-<variant>-<workload>.json
+results/                  JSON per run (<device>-<variant>-<workload>.json) + README.md tables
 ```
 
 ## Workloads
@@ -71,22 +90,35 @@ results/                  JSON per run: <device>-<variant>-<workload>.json
 | `repeat` | "rewrite this code" tasks | n-gram speculative decoding |
 | `shared` | ~1500-word shared system prompt + unique question | prefix caching / RadixAttention |
 
-## Results so far: Qwen3-1.7B on Apple M4 (16 GB, ~120 GB/s)
+## Results
 
-| Variant | Size | TPOT, 1 user | TTFT, 1 user |
-|---|---|---|---|
-| bf16 | 3.2 GB | ~41 ms | ~590 ms |
-| 8-bit | 1.7 GB | ~21 ms | ~570 ms |
-| 4-bit | 0.93 GB | ~12 ms | ~550 ms |
+All tables: [`results/README.md`](results/README.md), rebuilt by `make results`.
+Every decode step reads all the weights once, so the fastest possible time per
+token is weight bytes / memory bandwidth. The tables compare each run to that floor.
 
-- Single-user decode reads weights at ~80 GB/s in every variant (~67% of peak):
-  memory-bound, so halving bytes halves time per token.
-- TTFT doesn't improve: prefill is compute-bound and weight-only quantization
-  still does 16-bit math.
-- At 16 concurrent users results vary ±25% between runs; repeat before concluding.
+What the runs so far show:
+
+- **Decode reaches ~67% of peak memory bandwidth** on both an M4 (MLX) and a T4
+  (vLLM fp16). Halving the weight bytes roughly halves the time per token.
+- **4-bit weights speed up decode, not the first token.** On the T4, AWQ is
+  2.35x faster per token for 1 user, but its TTFT is slightly worse: prefill is
+  limited by math, and the GPU unpacks 4-bit weights to fp16 before multiplying.
+  AWQ also reaches only 53% of peak bandwidth (fp16: 68%) for the same reason.
+- **Freed memory goes to the KV cache.** One T4 in fp16 holds 30,720 tokens of KV
+  cache; at 64 users requests queue and TTFT reaches 10 s. AWQ (65,536 tokens) and
+  two T4s (101,376) cut that to 4.2 s and 2.1 s.
+- **Splitting a model over two T4s costs efficiency.** 1.69x faster per user, but
+  0.84-0.91x tokens per GPU below 64 users: the T4s have no peer-to-peer link, so
+  every layer's all-reduce crosses PCIe.
+- **n-gram speculative decoding did nothing (2-3% of drafts accepted):** with
+  thinking on, Qwen3 writes reasoning before copying any code, so guesses copied
+  from the prompt fail. Thinking stays on; a learned draft model (EAGLE) is the
+  speculative method that fits reasoning output.
 
 ## Not yet verified
 
-`modal_app.py` and `modal_serve.py` import and build their commands (tests cover
-this), but haven't run on a GPU yet. vLLM and SGLang are unpinned, so a flag may need adjusting on the
-first run.
+- Kaggle variants `awq_dp2`, `no_prefix_tp1` and the `shared` workload: in the
+  notebook, not run yet.
+- `modal_app.py` and `modal_serve.py` build their commands (tests cover this) but
+  have never run: Modal requires a payment method for GPUs.
+- vLLM and SGLang are unpinned, so a flag may need adjusting on a new version.

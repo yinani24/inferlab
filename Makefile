@@ -4,7 +4,7 @@ VARIANTS ?= bf16,fp8,fp8_kv
 GPU ?= H100
 WORKLOAD ?= chat
 
-.PHONY: setup test local cloud compare modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench
+.PHONY: setup test local cloud compare results modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench cuda-bench kaggle-notebook kaggle-cuda-notebook
 
 setup:            ## create venv and install everything
 	python3 -m venv $(VENV)
@@ -51,8 +51,11 @@ bench-remote:     ## benchmark a live endpoint from this Mac: make bench-remote 
 	  --concurrency 1,8,32,128 --max-tokens 256 --label remote-$(VARIANT) \
 	  --out results/remote-$(VARIANT)-chat.json
 
-compare:          ## table of every result file
+compare:          ## print tables of every result file
 	$(BIN)/inferlab-compare results/*.json
+
+results:          ## rebuild results/README.md from the result files
+	$(BIN)/inferlab-compare results/*.json --md results/README.md
 
 clean-logs:
 	rm -rf logs
@@ -69,8 +72,32 @@ $(KB)/bench_metal: kernels/metal/bench_metal.mm kernels/common/attention_ref.hpp
 	@mkdir -p $(KB)
 	clang++ $(CXXFLAGS) -fobjc-arc $< -framework Metal -framework Foundation -o $@
 
-kernels-test: $(KB)/test_ref   ## C++ reference self-tests
+$(KB)/test_gemv_ref: kernels/tests/test_gemv_ref.cpp kernels/common/gemv_ref.hpp
+	@mkdir -p $(KB)
+	clang++ $(CXXFLAGS) $< -o $@
+
+kernels-test: $(KB)/test_ref $(KB)/test_gemv_ref   ## C++ reference self-tests (attention + matmul)
 	./$(KB)/test_ref
+	./$(KB)/test_gemv_ref
 
 kernels-bench: $(KB)/bench_metal   ## run + verify every Metal kernel, write results table
 	./$(KB)/bench_metal --md results/kernels-metal-M4.md
+
+# CUDA (NVIDIA GPU + nvcc; default target T4 = sm_75, e.g. make cuda-bench ARCH=sm_89)
+NVCC ?= nvcc
+ARCH ?= sm_75
+NVCCFLAGS := -O3 -std=c++17 -arch=$(ARCH) -lineinfo -Ikernels/common
+
+$(KB)/bench_gemv: kernels/cuda/bench_gemv.cu kernels/cuda/gemv_kernels.cuh kernels/common/gemv_ref.hpp
+	@mkdir -p $(KB)
+	$(NVCC) $(NVCCFLAGS) $< -o $@
+
+cuda-bench: $(KB)/bench_gemv   ## run + verify every CUDA matmul kernel, write results table
+	./$(KB)/bench_gemv --md results/kernels-cuda-T4.md
+
+# ---------------------------------------------------------------- Kaggle (free T4 GPUs)
+kaggle-notebook:   ## regenerate notebooks/kaggle_vllm_t4.ipynb from the current bench code
+	$(BIN)/python notebooks/build_kaggle.py
+
+kaggle-cuda-notebook:   ## regenerate notebooks/kaggle_cuda_t4.ipynb from kernels/
+	$(BIN)/python notebooks/build_kaggle_cuda.py

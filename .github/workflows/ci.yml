@@ -36,3 +36,14 @@ jobs:
       - uses: actions/checkout@v4
       - run: make kernels/build/bench_metal
       - run: ./kernels/build/bench_metal --shape 2,1024 --shape 1,8192 --iters 3
+
+  cuda-compile:
+    name: CUDA kernels (compile only)
+    # GitHub's hosted runners have no NVIDIA GPU: this checks the CUDA code
+    # builds for T4 (sm_75). Running it needs a GPU (make cuda-bench on Kaggle).
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p kernels/build
+      - run: nvcc -O3 -std=c++17 -arch=sm_75 -lineinfo -Ikernels/common kernels/cuda/bench_gemv.cu -o kernels/build/bench_gemv
