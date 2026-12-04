@@ -19,7 +19,8 @@ runs on hardware that needs no payment method.
 | [`docs/roadmap.md`](docs/roadmap.md) | open experiments and what's next |
 | [`docs/workflow.md`](docs/workflow.md) | how to run an experiment, on Kaggle too |
 | [`results/attention-summary.md`](results/attention-summary.md) | decode attention: everything so far, with graphs |
-| [`results/published-comparison.md`](results/published-comparison.md) | our numbers next to published ones (Quest, FlashInfer, Marlin, ...) |
+| [`results/serving-vs-online.md`](results/serving-vs-online.md) | TTFT, TPOT and throughput vs published runs on the same GPUs (T4, M4) |
+| [`results/published-comparison.md`](results/published-comparison.md) | our kernels next to published ones (Quest, FlashInfer, Marlin, ...) |
 | [`kernels/README.md`](kernels/README.md) | decode matmul (CUDA) and attention (Metal) |
 | [`results/README.md`](results/README.md) | serving benchmark tables |
 
@@ -131,6 +132,26 @@ What the runs so far show:
   thinking on, Qwen3 writes reasoning before copying any code, so guesses copied
   from the prompt fail. Thinking stays on; a learned draft model (EAGLE) is the
   speculative method that fits reasoning output.
+
+### Against published runs on the same GPUs
+
+Full tables, method and sources: [`results/serving-vs-online.md`](results/serving-vs-online.md).
+Nobody has published Qwen3-4B on a T4 or Qwen3-1.7B on a base M4, so the
+closest models stand in, and each metric is also normalized for model size.
+
+![Serving decode vs published runs on the same GPUs](results/plots/serving-vs-online.png)
+
+| metric | ours | published, same GPU | where we stand |
+|---|---|---|---|
+| **T4 TTFT**, 1 user, ~600-token prompt | 239 ms (Qwen3-4B fp16, vLLM) | 242 ms (Qwen2.5-3B fp16, vLLM, 541 tokens) | level, on a 30% larger model (est. 20 vs 14 TFLOPS of prefill) |
+| **T4 TPOT**, 1 user, fp16 | 37.4 ms = 68% of floor | Qwen2.5-3B: 44.9 ms = 43% | ahead: the best T4 run we found |
+| **T4 TPOT**, 1 user, 4-bit | 15.9 ms = 53% (AWQ) | 13.1 ms = 49% (3B GPTQ); 26.6 ms = 53% (7B AWQ); llama.cpp 7B Q4_0 55% | level: 4-bit reaches ~half of floor on a T4 in every engine |
+| **T4 throughput**, 32 users | 215 tok/s fp16, 271 AWQ | 448 fp16, 711 GPTQ-Int4 (Qwen2.5-3B) | **behind 2-2.6x**: Qwen3-4B keeps 4x more KV cache per token (8 vs 2 KV heads), and vLLM's T4 attention is slow (estimate) |
+| **M4 TTFT** (prefill) | est. 3.5 TFLOPS (Qwen3-1.7B, MLX) | est. 3.0 TFLOPS (Llama-2-7B, llama.cpp) | level |
+| **M4 TPOT**, 1 user | 65-71% of floor (MLX, bf16 / 8 / 4-bit) | 77-83% (llama.cpp, Llama-2-7B F16 / Q8 / Q4) | behind: per-token overheads weigh more on a 1.7B model (guess) |
+
+On bigger GPUs, Qwen's own benchmark puts Qwen3-4B at 133 tok/s (bf16) on an H20:
+5x our T4 for ~12x the bandwidth.
 
 ### Decode attention kernels (T4)
 

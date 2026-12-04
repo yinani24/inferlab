@@ -61,6 +61,8 @@ Done: v0-v10 dense, int8 cache, v11 sparse with policy v2.
 | item | status | why | how to measure |
 |---|---|---|---|
 | Speculative decoding with a learned draft (EAGLE) or an MTP head | open | n-gram drafts did nothing with thinking on (2-3% accepted). Inkling-2-Mini ships an MTP head (`mtp.safetensors`) | acceptance rate, TPOT, `chat` and `repeat` workloads |
+| GPTQ-Int4 vs AWQ for Qwen3-4B on the T4 (vLLM) | open | a published Qwen2.5-3B GPTQ run reached 711 tok/s at 32 users; which part is the model and which the 4-bit kernel? | `chat` workload, same model, both formats ([`serving-vs-online.md`](../results/serving-vs-online.md)) |
+| llama.cpp vs MLX on the M4 with the same Qwen3-1.7B | open | llama.cpp reaches 77-83% of the M4's floor on Llama-2-7B, our MLX runs 65-71% on a 1.7B model: engine or model size? | `llama-bench` and `inferlab-local`, TPOT and % of floor |
 | `shared` workload (prefix caching) and `awq_dp2`, `no_prefix_tp1` variants | open | in the Kaggle notebook, never run | `make kaggle-notebook`, then `make results` |
 
 ## 6. Other models
