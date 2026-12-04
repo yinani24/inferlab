@@ -66,8 +66,8 @@ make kaggle-cuda-notebook                           # restore the default notebo
   ~2-5%; treat smaller differences as ties.
 - **Same-run comparisons:** compare versions within one bench run, not across
   runs.
-- **Privacy:** no personal paths, usernames or emails in commits. API keys live
-  in `.env` (gitignored). Before committing:
+- **Privacy:** no personal paths, usernames or emails in commits. Secrets, if any,
+  live in `.env` (gitignored). Before committing:
   ```bash
   git diff --cached | grep -inE '/Users/|@[a-z0-9.-]+\.(com|ai)|kaggle\.com/'
   ```

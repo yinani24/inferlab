@@ -4,8 +4,7 @@ What we know, what is still open, and how we'd measure each item. Pick an item,
 follow [`workflow.md`](workflow.md), and update this file when it lands. Negative
 results count: record them and strike the item through.
 
-Status: **next** = the strongest candidates now; **open** = worth doing;
-**blocked** = waiting on something outside the repo.
+Status: **next** = the strongest candidates now; **open** = worth doing.
 
 ## Where a decode step's time goes today (Qwen3-4B fp16, 1 user, T4)
 
@@ -63,7 +62,6 @@ Done: v0-v10 dense, int8 cache, v11 sparse with policy v2.
 |---|---|---|---|
 | Speculative decoding with a learned draft (EAGLE) or an MTP head | open | n-gram drafts did nothing with thinking on (2-3% accepted). Inkling-2-Mini ships an MTP head (`mtp.safetensors`) | acceptance rate, TPOT, `chat` and `repeat` workloads |
 | `shared` workload (prefix caching) and `awq_dp2`, `no_prefix_tp1` variants | open | in the Kaggle notebook, never run | `make kaggle-notebook`, then `make results` |
-| Modal runs on H100 (FP8 KV, SGLang) | **blocked** | Modal needs a payment method on the account | `make cloud` |
 
 ## 6. Other models
 
