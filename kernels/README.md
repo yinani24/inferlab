@@ -66,7 +66,10 @@ Once you're at the bandwidth ceiling, the only lever left is **moving fewer byte
   production (`fp8_e4m3` KV).
 - **Paged KV cache:** the same kernel, reading through a block table the way
   vLLM's PagedAttention does. It adds indirection but avoids wasted memory.
-- **Port to CUDA:** the decode *matmul* is ported first (below); attention next.
+- **Port to CUDA:** done for both. The CUDA decode attention (v0-v11, incl.
+  tensor cores and Quest-style sparse reads) is summarized in
+  [`results/attention-summary.md`](../results/attention-summary.md); per-version
+  notes in [`docs/attention-log.md`](../docs/attention-log.md).
 
 ## CUDA: decode matmul on T4
 

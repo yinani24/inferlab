@@ -4,12 +4,12 @@ VARIANTS ?= bf16,fp8,fp8_kv
 GPU ?= H100
 WORKLOAD ?= chat
 
-.PHONY: setup test local cloud compare results modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench cuda-bench cuda-attention-bench cuda-sparse-bench kaggle-notebook kaggle-cuda-notebook
+.PHONY: setup test local cloud compare results modal-login clean-logs keygen serve deploy stop chat bench-remote kernels-test kernels-bench cuda-bench cuda-attention-bench cuda-sparse-bench kaggle-notebook kaggle-cuda-notebook plots
 
 setup:            ## create venv and install everything
 	python3 -m venv $(VENV)
 	$(BIN)/pip install -q --upgrade pip
-	$(BIN)/pip install -q -e ".[mac,cloud,dev]"
+	$(BIN)/pip install -q -e ".[mac,cloud,dev,plots]"
 
 test:             ## unit tests (no GPU, no network)
 	$(BIN)/pytest -q
@@ -56,6 +56,9 @@ compare:          ## print tables of every result file
 
 results:          ## rebuild results/README.md from the result files
 	$(BIN)/inferlab-compare results/*.json --md results/README.md
+
+plots:            ## redraw results/plots/*.png from the attention result tables (needs .[plots])
+	$(BIN)/python notebooks/plot_attention.py
 
 clean-logs:
 	rm -rf logs

@@ -22,6 +22,10 @@ make results      # rebuild results/README.md from every result file
 
 - **Decode attention** in C++ (CPU reference) and Metal, optimized step by step
   from 6 GB/s to ~104 GB/s on an M4, about 95%+ of the measured bandwidth ceiling.
+- **Decode attention** in CUDA for the T4, v0 to v11: 90-92% of the measured
+  bandwidth ceiling with an fp16 KV cache, ~295 us per layer with int8, and
+  Quest-style sparse reads (2-3x faster on real Qwen3-4B K/V at 16K tokens).
+  Summary with graphs: [`results/attention-summary.md`](results/attention-summary.md).
 - **Decode matmul** in CUDA for the T4: fp16, 4-bit (W4A16) and int8 (W8A8) on
   Qwen3-4B's layer shapes. fp16 reaches 98% of the bandwidth floor at 1 user;
   moving the 4-bit math onto tensor cores makes 8 users 2.6x faster (35.1 → 13.7 ms
@@ -30,6 +34,7 @@ make results      # rebuild results/README.md from every result file
 ```bash
 make kernels-test && make kernels-bench   # CPU tests + Metal (Mac)
 make cuda-bench                          # CUDA (NVIDIA GPU)
+make plots                               # redraw the attention graphs from results/
 ```
 
 ## Free GPUs: Kaggle notebook
@@ -115,6 +120,35 @@ What the runs so far show:
   thinking on, Qwen3 writes reasoning before copying any code, so guesses copied
   from the prompt fail. Thinking stays on; a learned draft model (EAGLE) is the
   speculative method that fits reasoning output.
+
+### Decode attention kernels (T4)
+
+Full write-up: [`results/attention-summary.md`](results/attention-summary.md).
+Reasoning per version: [`docs/attention-log.md`](docs/attention-log.md).
+
+![Our kernels vs library attention](results/plots/attention-vs-baselines-T4.png)
+
+- **Dense v10 reaches 90-92% of the T4's measured bandwidth.** One decode step's
+  attention over 36 layers at 1 user x 32K tokens: 10.7 ms with an int8 cache,
+  19.1 ms fp16. A cuBLAS matmul takes 57.7 ms, PyTorch SDPA 70 ms and vLLM's
+  Triton kernel 318 ms.
+- **Sparse reads help on real K/V.** Reading 4096 of 16384 tokens per step:
+  279 -> 136 us per layer, with output identical to dense in the needle test.
+  Reading 1024: 83 us; the answer is still found, but the text drifts.
+- **Score + select (~41-47 us) is now the floor.** Fusing them, or passing
+  softmax stats between them, was correct but not faster.
+- **TTFT is untouched**: all of this is decode. The kernels have not yet run
+  inside a model, so end-to-end TPOT is an estimate (summary, section 7).
+
+![Where a sparse step's time goes](results/plots/sparse-step-breakdown-T4.png)
+
+- **Other models:** full-attention layers in current models (Qwen3, Llama 3,
+  Thinking Machines' Inkling family) use GQA with head dim 128, our kernels'
+  design point. Inkling-family models put one full layer among every six. What
+  is missing is support for 3, 6 or 8 query heads per KV head (we have 4) and
+  Inkling's relative position bias.
+
+![Attention layout per model](results/plots/model-attention-layouts.png)
 
 ## Not yet verified
 
