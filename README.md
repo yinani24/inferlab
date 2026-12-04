@@ -1,14 +1,40 @@
 # inferlab
 
-Measure LLM serving performance, change one thing, measure again.
-Runs locally on Apple Silicon (MLX), on Kaggle's free T4 GPUs (vLLM), and on
-rented GPUs (Modal, vLLM and SGLang). Every experiment is one entry in
-`configs/variants.toml`.
+A lab for making LLM inference faster on GPUs, done in the open: measure,
+change one thing, measure again, and write down what happened, including what
+didn't work.
+
+Two levels:
+- **Serving:** benchmark engines (vLLM, SGLang, MLX) and their options on real
+  hardware: TTFT, TPOT and throughput against the memory-bandwidth floor.
+- **Kernels:** write the hot loops ourselves (decode attention, decode matmul)
+  in CUDA and Metal. Each one is checked against a CPU reference and measured
+  against the hardware limit and against library implementations.
+
+Hardware so far: an Apple M4 (MLX, Metal) and Kaggle's free Tesla T4s (CUDA).
+
+| start here | for |
+|---|---|
+| [`docs/roadmap.md`](docs/roadmap.md) | open experiments and what's next |
+| [`docs/workflow.md`](docs/workflow.md) | how to run an experiment, on Kaggle too |
+| [`results/attention-summary.md`](results/attention-summary.md) | decode attention: everything so far, with graphs |
+| [`kernels/README.md`](kernels/README.md) | decode matmul (CUDA) and attention (Metal) |
+| [`results/README.md`](results/README.md) | serving benchmark tables |
+
+### Where things stand
+
+| area | best so far | open |
+|---|---|---|
+| Decode attention (T4) | 90-92% of measured bandwidth (fp16), ~295 us per layer (int8), 5x faster than a cuBLAS matmul at 32K | other head-group sizes, running inside a model |
+| Sparse attention (T4) | 2x at 16K with output identical to dense (needle test) | score + select fixed cost, broader accuracy tests |
+| Decode matmul (T4) | fp16 at 98% of floor; 4-bit at 8 users 2.6x faster with tensor cores | short-K layers, W4A8 |
+| Serving (M4, T4) | ~67% of peak bandwidth in vLLM / MLX decode | speculative decoding with a learned draft, prefix caching |
+| Prefill / TTFT | measured, not optimized | int8 tensor cores, prefill attention |
 
 ## Quick start
 
 ```bash
-make setup        # venv + package + MLX + Modal client + pytest
+make setup        # venv + package + MLX + Modal client + pytest + matplotlib
 make test         # unit tests, no GPU needed
 make local        # benchmark bf16 / 8-bit / 4-bit on this Mac
 make modal-login  # one-time, opens browser
@@ -22,6 +48,10 @@ make results      # rebuild results/README.md from every result file
 
 - **Decode attention** in C++ (CPU reference) and Metal, optimized step by step
   from 6 GB/s to ~104 GB/s on an M4, about 95%+ of the measured bandwidth ceiling.
+- **Decode attention** in CUDA for the T4, v0 to v11: 90-92% of the measured
+  bandwidth ceiling with an fp16 KV cache, ~295 us per layer with int8, and
+  Quest-style sparse reads (2-3x faster on real Qwen3-4B K/V at 16K tokens).
+  Summary with graphs: [`results/attention-summary.md`](results/attention-summary.md).
 - **Decode matmul** in CUDA for the T4: fp16, 4-bit (W4A16) and int8 (W8A8) on
   Qwen3-4B's layer shapes. fp16 reaches 98% of the bandwidth floor at 1 user;
   moving the 4-bit math onto tensor cores makes 8 users 2.6x faster (35.1 → 13.7 ms
@@ -30,6 +60,7 @@ make results      # rebuild results/README.md from every result file
 ```bash
 make kernels-test && make kernels-bench   # CPU tests + Metal (Mac)
 make cuda-bench                          # CUDA (NVIDIA GPU)
+make plots                               # redraw the attention graphs from results/
 ```
 
 ## Free GPUs: Kaggle notebook
@@ -68,6 +99,8 @@ For clean engine numbers use `make cloud`, which benchmarks inside the GPU conta
 ## Layout
 
 ```
+docs/roadmap.md           open experiments; docs/workflow.md: how to run one
+docs/*-log.md             reasoning per kernel version
 configs/variants.toml     hardware specs + experiments per target (local, kaggle, cloud)
 src/inferlab/
   bench.py                load generator: TTFT, TPOT, tok/s across concurrency levels
@@ -77,10 +110,12 @@ src/inferlab/
   modal_app.py            GPU runner: engine + bench inside one Modal container
   modal_serve.py          live endpoint: engine behind a public URL + API key
   compare.py              markdown tables, incl. % of peak memory bandwidth
-notebooks/build_kaggle.py generates the Kaggle notebook from [kaggle]
+notebooks/build_kaggle.py generates the Kaggle serving notebook from [kaggle]
+notebooks/build_kaggle_cuda.py  Kaggle notebook for the CUDA kernels (+ real K/V, baselines)
+notebooks/plot_attention.py     graphs in results/plots/ from the result tables
 tests/                    timing math vs a fake server; tables; every variant builds
-kernels/                  C++ reference + Metal decode-attention kernels
-results/                  JSON per run (<device>-<variant>-<workload>.json) + README.md tables
+kernels/                  CPU references, CUDA and Metal kernels, benches
+results/                  serving JSON + tables, kernel result tables, plots/
 ```
 
 ## Workloads
@@ -115,6 +150,35 @@ What the runs so far show:
   thinking on, Qwen3 writes reasoning before copying any code, so guesses copied
   from the prompt fail. Thinking stays on; a learned draft model (EAGLE) is the
   speculative method that fits reasoning output.
+
+### Decode attention kernels (T4)
+
+Full write-up: [`results/attention-summary.md`](results/attention-summary.md).
+Reasoning per version: [`docs/attention-log.md`](docs/attention-log.md).
+
+![Our kernels vs library attention](results/plots/attention-vs-baselines-T4.png)
+
+- **Dense v10 reaches 90-92% of the T4's measured bandwidth.** One decode step's
+  attention over 36 layers at 1 user x 32K tokens: 10.7 ms with an int8 cache,
+  19.1 ms fp16. A cuBLAS matmul takes 57.7 ms, PyTorch SDPA 70 ms and vLLM's
+  Triton kernel 318 ms.
+- **Sparse reads help on real K/V.** Reading 4096 of 16384 tokens per step:
+  279 -> 136 us per layer, with output identical to dense in the needle test.
+  Reading 1024: 83 us; the answer is still found, but the text drifts.
+- **Score + select (~41-47 us) is now the floor.** Fusing them, or passing
+  softmax stats between them, was correct but not faster.
+- **TTFT is untouched**: all of this is decode. The kernels have not yet run
+  inside a model, so end-to-end TPOT is an estimate (summary, section 7).
+
+![Where a sparse step's time goes](results/plots/sparse-step-breakdown-T4.png)
+
+- **Other models:** full-attention layers in current models (Qwen3, Llama 3,
+  Thinking Machines' Inkling family) use GQA with head dim 128, our kernels'
+  design point. Inkling-family models put one full layer among every six. What
+  is missing is support for 3, 6 or 8 query heads per KV head (we have 4) and
+  Inkling's relative position bias.
+
+![Attention layout per model](results/plots/model-attention-layouts.png)
 
 ## Not yet verified
 

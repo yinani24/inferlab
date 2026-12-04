@@ -24,20 +24,11 @@
 #include <string>
 #include <vector>
 
+#include "common.cuh"
 #include "gemv_kernels.cuh"
 #include "gemv_ref.hpp"
 
 using namespace inferlab;
-
-#define CUDA_CHECK(call)                                                                    \
-    do {                                                                                    \
-        cudaError_t e_ = (call);                                                            \
-        if (e_ != cudaSuccess) {                                                            \
-            std::fprintf(stderr, "CUDA error %s at %s:%d: %s\n", cudaGetErrorName(e_),      \
-                         __FILE__, __LINE__, cudaGetErrorString(e_));                       \
-            std::exit(1);                                                                   \
-        }                                                                                   \
-    } while (0)
 
 static int cdiv(long a, long b) { return int((a + b - 1) / b); }
 
@@ -173,36 +164,6 @@ static std::vector<int> rows_to_check(int N) {
     for (int n = 0; n < N; n += step) rows.push_back(n);
     if (rows.back() != N - 1) rows.push_back(N - 1);
     return rows;
-}
-
-static double measure_ceiling(size_t bytes) {
-    size_t n = bytes / sizeof(uint4);
-    uint4* buf;
-    uint32_t* out;
-    CUDA_CHECK(cudaMalloc(&buf, n * sizeof(uint4)));
-    CUDA_CHECK(cudaMalloc(&out, 4));
-    CUDA_CHECK(cudaMemset(buf, 1, n * sizeof(uint4)));
-    int sms;
-    CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
-    cudaEvent_t a, b;
-    CUDA_CHECK(cudaEventCreate(&a));
-    CUDA_CHECK(cudaEventCreate(&b));
-    double best = 0;
-    for (int rep = 0; rep < 5; ++rep) {
-        CUDA_CHECK(cudaEventRecord(a));
-        gemv::bw_read<<<sms * 8, 256>>>(buf, n, out);
-        CUDA_CHECK(cudaEventRecord(b));
-        CUDA_CHECK(cudaEventSynchronize(b));
-        float ms;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, a, b));
-        if (rep) best = std::max(best, bytes / (ms * 1e-3) / 1e9);  // rep 0 = warm-up
-    }
-    CUDA_CHECK(cudaGetLastError());
-    cudaFree(buf);
-    cudaFree(out);
-    cudaEventDestroy(a);
-    cudaEventDestroy(b);
-    return best;
 }
 
 struct Row {
