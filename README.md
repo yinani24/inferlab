@@ -18,6 +18,7 @@ Hardware so far: an Apple M4 (MLX, Metal) and Kaggle's free Tesla T4s (CUDA).
 | [`docs/roadmap.md`](docs/roadmap.md) | open experiments and what's next |
 | [`docs/workflow.md`](docs/workflow.md) | how to run an experiment, on Kaggle too |
 | [`results/attention-summary.md`](results/attention-summary.md) | decode attention: everything so far, with graphs |
+| [`results/published-comparison.md`](results/published-comparison.md) | our numbers next to published ones (Quest, FlashInfer, Marlin, ...) |
 | [`kernels/README.md`](kernels/README.md) | decode matmul (CUDA) and attention (Metal) |
 | [`results/README.md`](results/README.md) | serving benchmark tables |
 
@@ -183,6 +184,17 @@ Reasoning per version: [`docs/attention-log.md`](docs/attention-log.md).
   Inkling's relative position bias.
 
 ![Attention layout per model](results/plots/model-attention-layouts.png)
+
+### Against published results
+
+[`results/published-comparison.md`](results/published-comparison.md) maps each
+step to the published technique it follows and normalizes both to their own
+ideal: dense attention at 79% of spec bandwidth (FlashInfer reports "close to
+100%"), sparse reads at 52% of their ideal speedup vs Quest's 88%, 4-bit matmul
+at 85% vs Marlin's ~100%, and serving at 68% of the floor, in line with L4 / L40S
+and above A100 / H100 at batch 1.
+
+![Ours vs published](results/plots/published-comparison.png)
 
 ## Not yet verified
 
