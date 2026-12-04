@@ -67,6 +67,27 @@ int main() {
         float diff = inferlab::max_abs_diff(o.data(), o.data() + 4 * s.D, s.D);   // head 4: KV 1
         check("GQA: heads 0-3 share KV head 0, head 4 does not", same < 1e-7f && diff > 1e-3f, same);
     }
+    {  // int8 KV cache: round-trip error within half a step, and attention stays close to fp32
+        Shape s{2, 32, 8, 512, 128};
+        auto Q = random_vec(s.q_elems(), -1, 1, 13), K = random_vec(s.kv_elems(), -1, 1, 14),
+             V = random_vec(s.kv_elems(), -1, 1, 15);
+        const size_t rows = s.kv_elems() / s.D;
+        std::vector<int8_t> Kq(s.kv_elems()), Vq(s.kv_elems());
+        std::vector<float> Ks(rows), Vs(rows), Kd(s.kv_elems()), Vd(s.kv_elems());
+        inferlab::quantize_kv8(K.data(), rows, s.D, Kq.data(), Ks.data());
+        inferlab::quantize_kv8(V.data(), rows, s.D, Vq.data(), Vs.data());
+        inferlab::dequantize_kv8(Kq.data(), Ks.data(), rows, s.D, Kd.data());
+        inferlab::dequantize_kv8(Vq.data(), Vs.data(), rows, s.D, Vd.data());
+        float worst = 0;
+        for (size_t i = 0; i < K.size(); ++i)
+            worst = std::max(worst, std::fabs(Kd[i] - K[i]) / Ks[i / s.D]);
+        check("int8 KV round-trip error <= half a step", worst <= 0.5001f, worst);
+        std::vector<float> o(s.q_elems()), o8(s.q_elems());
+        inferlab::decode_attention_online(s, Q.data(), K.data(), V.data(), o.data());
+        inferlab::decode_attention_online(s, Q.data(), Kd.data(), Vd.data(), o8.data());
+        float e = inferlab::max_abs_diff(o.data(), o8.data(), o.size());
+        check("attention on int8 KV within 1e-2 of fp32", e < 1e-2f, e);
+    }
     std::printf(failures ? "\n%d FAILED\n" : "\nall passed\n", failures);
     return failures ? 1 : 0;
 }

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace inferlab {
@@ -83,6 +84,28 @@ void decode_attention_online(const Shape& s, const T* Q, const T* K, const T* V,
             float* o = O + (size_t(b) * s.Hq + h) * s.D;
             for (int d = 0; d < s.D; ++d) o[d] = acc[d] / l;
         }
+}
+
+// int8 KV cache: each row (one token of one KV head, D values) is stored as D
+// int8 values in -127..127 plus one float scale = max|x| / 127, so x ~ q * scale.
+// D + 4 bytes per row instead of 2D for fp16 (1.94x fewer at D = 128).
+inline void quantize_kv8(const float* X, size_t rows, int D, int8_t* q, float* scales) {
+    for (size_t r = 0; r < rows; ++r) {
+        const float* x = X + r * D;
+        float amax = 0;
+        for (int d = 0; d < D; ++d) amax = std::max(amax, std::fabs(x[d]));
+        const float s = amax > 0 ? amax / 127.f : 1.f;
+        scales[r] = s;
+        for (int d = 0; d < D; ++d) {
+            long v = std::lround(x[d] / s);
+            q[r * D + d] = int8_t(v < -127 ? -127 : v > 127 ? 127 : v);
+        }
+    }
+}
+
+inline void dequantize_kv8(const int8_t* q, const float* scales, size_t rows, int D, float* X) {
+    for (size_t r = 0; r < rows; ++r)
+        for (int d = 0; d < D; ++d) X[r * D + d] = float(q[r * D + d]) * scales[r];
 }
 
 inline float max_abs_diff(const float* a, const float* b, size_t n) {
