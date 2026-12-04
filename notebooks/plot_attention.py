@@ -254,6 +254,95 @@ def plot_models() -> None:
     save(fig, "model-attention-layouts.png")
 
 
+# ---------------------------------------------------------------- 7. against published numbers
+# Published numbers are hard-coded with their source; ours are read from results/.
+# Details and caveats: results/published-comparison.md.
+QUEST_SPEEDUP = 7.03  # Quest, arXiv 2406.10774: self-attention, 32K context, budget 2048, RTX 4090
+MARLIN_SPEEDUP, MARLIN_IDEAL = 3.9, 3.87  # github.com/IST-DASLab/marlin: 4-bit vs fp16, A10, batch 1-32
+PAPER_FLOOR = [  # arXiv 2605.30571: Qwen2.5-7B, batch 1, bf16, context 2048, % of bandwidth floor
+    ("L4", 81), ("L40S", 72), ("A100", 31), ("H100", 27),
+]
+
+
+def section_table(name: str, heading: str) -> list[dict[str, str]]:
+    """Rows of the first markdown table after the line `heading` in results/<name>."""
+    text = (RES / name).read_text().split(heading, 1)[1]
+    lines = []
+    for l in text.splitlines():
+        if l.startswith("|"):
+            lines.append(l)
+        elif lines:
+            break
+    head = [c.strip() for c in lines[0].strip("|").split("|")]
+    return [dict(zip(head, (c.strip() for c in l.strip("|").split("|")))) for l in lines[2:]]
+
+
+def ours_vs_published() -> list[tuple[str, float, str, float, str]]:
+    """(row, ours % of ideal, our label, published % of ideal, published label)."""
+    # Sparse: ideal = dense bytes / (page bounds + selected pages) = 32768 / (32768/16 + 2048) = 8x.
+    r = next(r for r in table("attention-sparse-T4.md")
+             if r["case"] == "random B=1, L=32768" and r["cache"] == "fp16"
+             and r["policy"] == "v2" and r["budget"].startswith("2048"))
+    ours_sp = num(r["dense us"]) / num(r["2k stats us"])
+    # 4-bit matmul at 8 users: ideal = fp16 floor / w4 floor (lm_head stays fp16 in both).
+    mm = {(r["format"], r["B"]): r for r in
+          section_table("kernels-cuda-T4.md", "## One Qwen3-4B decode step, matmuls only")}
+    ours_w4 = num(mm[("fp16", "8")]["matmul ms/step"]) / num(mm[("w4", "8")]["matmul ms/step"])
+    ideal_w4 = num(mm[("fp16", "8")]["floor ms"]) / num(mm[("w4", "8")]["floor ms"])
+    serve = {(r["device"], r["variant"], r["workload"]): r for r in table("README.md")}
+    t4 = num(serve[("T4", "fp16_tp1", "chat")]["% of peak bandwidth"])
+    l4 = dict(PAPER_FLOOR)["L4"]
+    return [
+        ("Sparse attention, 32K tokens,\nread 2048 (speedup / ideal 8x)",
+         100 * ours_sp / 8, f"ours {ours_sp:.1f}x (T4)", 100 * QUEST_SPEEDUP / 8, f"Quest {QUEST_SPEEDUP}x (RTX 4090)"),
+        ("4-bit weight matmul vs fp16\n(speedup / ideal)",
+         100 * ours_w4 / ideal_w4, f"ours {ours_w4:.1f}x of {ideal_w4:.1f}x (T4, 8 users)",
+         100 * min(1.0, MARLIN_SPEEDUP / MARLIN_IDEAL), f"Marlin ~{MARLIN_SPEEDUP}x of {MARLIN_IDEAL}x (A10)"),
+        ("Serving decode, 1 user\n(% of bandwidth floor)",
+         t4, f"ours, vLLM fp16 (T4)", l4, "arXiv 2605.30571 (L4)"),
+    ]
+
+
+def plot_published() -> None:
+    rows = ours_vs_published()
+    fig, ax = plt.subplots(figsize=(9, 3.8))
+    h = 0.36
+    for i, (name, ours, ol, pub, pl) in enumerate(rows):
+        y = len(rows) - 1 - i
+        for dy, v, lab, color in ((h / 2, ours, ol, BLUE), (-h / 2, pub, pl, GRAY)):
+            ax.barh(y + dy, v, height=h, color=color, edgecolor=SURFACE, linewidth=2)
+            ax.text(v + 1, y + dy, f"{v:.0f}%  {lab}", va="center", fontsize=9, color=INK2)
+    ax.set_yticks(range(len(rows))[::-1], [r[0] for r in rows])
+    ax.set_xlim(0, 160)
+    ax.set_xticks(range(0, 101, 20))
+    ax.set_xlabel("% of the ideal (higher is better)")
+    ax.grid(axis="y", visible=False)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in (BLUE, GRAY)]
+    ax.legend(handles, ["ours", "published"], loc="upper center", bbox_to_anchor=(0.3, -0.18), ncol=2,
+              fontsize=9)
+    ax.set_title("Against published results, each normalized to its own ideal", loc="left")
+    save(fig, "published-comparison.png")
+
+
+def plot_serving_floor() -> None:
+    serve = table("README.md")
+    ours = [(f"{r['device']} {r['variant'].replace('_tp1', '')} (ours)", num(r["% of peak bandwidth"]))
+            for r in serve if r["workload"] == "chat" and r["GPUs"] == "1"]
+    pub = [(f"{g} (arXiv 2605.30571)", v) for g, v in PAPER_FLOOR]
+    rows = ours + pub
+    fig, ax = plt.subplots(figsize=(8, 3.8))
+    y = list(range(len(rows)))[::-1]
+    for yi, (name, v) in zip(y, rows):
+        ax.barh(yi, v, height=0.7, color=BLUE if "(ours)" in name else GRAY, edgecolor=SURFACE, linewidth=2)
+        ax.text(v + 1, yi, f"{v:.0f}%", va="center", fontsize=9, color=INK2)
+    ax.set_yticks(y, [r[0] for r in rows])
+    ax.set_xlim(0, 100)
+    ax.set_xlabel("decode time at the bandwidth floor / measured decode time, 1 user (%)")
+    ax.grid(axis="y", visible=False)
+    ax.set_title("Bigger GPUs reach less of their floor at batch 1", loc="left")
+    save(fig, "serving-floor-by-gpu.png")
+
+
 def main() -> None:
     style()
     plot_kernels()
@@ -263,6 +352,8 @@ def main() -> None:
     plot_sparse_accuracy(sp)
     plot_experiments(sp)
     plot_models()
+    plot_published()
+    plot_serving_floor()
 
 
 if __name__ == "__main__":

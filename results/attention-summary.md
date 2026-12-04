@@ -257,7 +257,14 @@ What this means for these kernels:
     at fp16, and the T4 has no bf16. Those models can be benchmarked as shapes on
     random data.
 
-## 9. Not done yet
+## 9. Next to published results
+
+[`published-comparison.md`](published-comparison.md): v10 at 79% of spec
+bandwidth vs FlashInfer's "close to 100%"; v11 at 4.2x vs Quest's 7.03x at 32K
+with a 2048-token budget (same 8x ideal), the gap being select (30 us vs 5-10 us)
+and attend.
+
+## 10. Not done yet
 
 - Run the kernels inside a model's decode loop and measure real TPOT (and confirm
   TTFT is unchanged).
