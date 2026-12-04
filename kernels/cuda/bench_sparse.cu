@@ -14,8 +14,10 @@
 // On random data attention is flat, so mass kept ~ budget share: only real K/V
 // says whether sparse reads are accurate.
 //
-// Each configuration runs twice: score and select as two kernels, and as one
-// fused kernel (quest_fused); both must pass the same checks.
+// Each configuration runs three ways, and all must pass the same checks:
+//   2 kernels  quest_score, then quest_select (which re-reads every bound for v2's logsumexp)
+//   2k stats   quest_score<true> also writes per-block (max, sum of exp); quest_select merges those
+//   fused      quest_fused: score + select in one launch
 //
 // Policies (QuestPolicy in sparse_ref.hpp):
 //   v1  max over the 4 heads' raw bounds, nothing forced (the first version)
@@ -153,13 +155,16 @@ int main(int argc, char** argv) {
                      "upper bound on q.k from per-page key min/max. Policy `v1` = max over the 4 query heads' raw "
                      "bounds; `v2` = max over heads of each head's estimated softmax share, with the first page and "
                      "the last 4 pages always kept. `dense` = v10 reading every page. `2 kernels` = score, select, "
-                     "attend as separate launches; `fused` = score + select in one launch (`s+s`). `mass kept` = "
+                     "attend as separate launches (select re-reads every bound for v2's logsumexp); `2k stats` = the "
+                     "same, but score also writes per-block (max, sum of exp) and select merges those (v1 needs "
+                     "neither); `fused` = score + select in one launch (`s+s`). Speedup, mass kept and err are for "
+                     "`2k stats`. `mass kept` = "
                      "share of the dense softmax weight inside the selected pages (mean / worst query head). "
                      "`err dense` = max abs difference from dense attention on the same cache. `check` = the kernel "
                      "matches exact CPU attention over the same pages and the selection is a true top-k. Random data "
                      "has flat attention (mass kept ~ budget share); real K/V is peaky.\n\n"
-                     "| case | cache | policy | budget | dense us | 2 kernels us | fused us | score | select | s+s fused | attend | speedup (fused) | mass kept | err dense | check |\n"
-                     "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
+                     "| case | cache | policy | budget | dense us | 2 kernels us | 2k stats us | fused us | score + select | score + select (stats) | s+s fused | attend | speedup | mass kept | err dense | check |\n"
+                     "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
     bool all_ok = true;
     char line[512];
 
@@ -231,7 +236,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&dPacc, slots * D * sizeof(float)));
         const int T = attn::THREADS;
         const int sblocks = std::max(1, (opt.target_blocks + pairs - 1) / pairs);
-        float2* dStats;     // quest_fused: per-block (max, sum exp) per head
+        float2* dStats;     // 2k stats / quest_fused: per-block (max, sum exp) per head
         unsigned* dCnt;     // quest_fused: arrivals per pair, reset by the kernel
         CUDA_CHECK(cudaMalloc(&dStats, size_t(pairs) * sblocks * attn::G * sizeof(float2)));
         CUDA_CHECK(cudaMalloc(&dCnt, pairs * sizeof(unsigned)));
@@ -270,12 +275,23 @@ int main(int argc, char** argv) {
                 int splits, chunk;
                 split_sizes(pairs, kp * PG, opt.target_blocks, 64, PG, splits, chunk);  // a small budget still fills the GPU
                 const attn::Params ps{B, HQ, HKV, L, s.scale(), chunk, splits};
-                auto score = [&] { attn::quest_score<<<pairs * sblocks, T>>>(dQ, dMin, dMax, ps, P, sblocks, dBounds); };
                 const QuestPolicy pl = pol;  // C++17 lambdas can't capture structured bindings
                 const char* pname = pol_name;
+                auto score = [&] {
+                    attn::quest_score<false><<<pairs * sblocks, T>>>(dQ, dMin, dMax, ps, P, sblocks, dBounds, nullptr);
+                };
                 auto select = [&] {
                     attn::quest_select<<<pairs, attn::SEL_THREADS, P * sizeof(uint32_t)>>>(
-                        dBounds, P, kp, pl.sink, pl.recent, pl.per_head ? 1 : 0, ps.scale, dPages);
+                        dBounds, nullptr, 0, P, kp, pl.sink, pl.recent, pl.per_head ? 1 : 0, ps.scale, dPages);
+                };
+                // v1 needs no logsumexp, so its "stats" pipeline is the plain one
+                auto score_st = [&] {
+                    if (pl.per_head) attn::quest_score<true><<<pairs * sblocks, T>>>(dQ, dMin, dMax, ps, P, sblocks, dBounds, dStats);
+                    else score();
+                };
+                auto select_st = [&] {
+                    attn::quest_select<<<pairs, attn::SEL_THREADS, P * sizeof(uint32_t)>>>(
+                        dBounds, dStats, sblocks, P, kp, pl.sink, pl.recent, pl.per_head ? 1 : 0, ps.scale, dPages);
                 };
                 auto attend = [&] {
                     if (q8) attn::attn_v10<int8_t, true><<<pairs * splits, T>>>(dQ, dKq, dVq, dKs, dVs, ps, dPages, kp, dPm, dPl, dPacc);
@@ -288,6 +304,7 @@ int main(int argc, char** argv) {
                         dCnt, dPages);
                 };
                 auto two = [&] { score(); select(); attend(); };
+                auto two_st = [&] { score_st(); select_st(); attend(); };
                 auto one = [&] { fused(); attend(); };
 
                 // run one pipeline and check it: selection, bounds, output vs exact attention on its pages
@@ -338,21 +355,24 @@ int main(int argc, char** argv) {
                                 pname, budget, how, kern_err, bound_err, mmean, mmin, ok ? "ok" : "FAIL");
                     return Check{ok, max_abs_diff(out.data(), ref.data(), out.size()), mmean, mmin};
                 };
-                const Check c2 = verify(two, "2 kernels"), c1 = verify(one, "fused");
-                const bool ok = c2.ok && c1.ok;
+                const Check c2 = verify(two, "2 kernels"), cst = verify(two_st, "2k stats"), c1 = verify(one, "fused");
+                const bool ok = c2.ok && cst.ok && c1.ok;
                 all_ok &= ok;
 
-                const double us2 = time_us(two), us1 = time_us(one), us_s = time_us(score), us_sel = time_us(select),
+                const double us2 = time_us(two), us_st = time_us(two_st), us1 = time_us(one), us_s = time_us(score),
+                             us_sel = time_us(select), us_s2 = time_us(score_st), us_sel2 = time_us(select_st),
                              us_f = time_us(fused), us_a = time_us(attend);
                 std::printf("  %s %s budget %5d (%3d/%d pages): 2 kernels %7.1f us (score %.1f, select %.1f), "
-                            "fused %7.1f us (score+select %.1f), attend %.1f, %.2fx vs dense  %s\n",
-                            cache, pol_name, budget, kp, P, us2, us_s, us_sel, us1, us_f, us_a, dense_us / us1,
-                            ok ? "ok" : "FAIL");
+                            "2k stats %7.1f us (score %.1f, select %.1f), fused %7.1f us (score+select %.1f), "
+                            "attend %.1f, %.2fx vs dense  %s\n",
+                            cache, pol_name, budget, kp, P, us2, us_s, us_sel, us_st, us_s2, us_sel2, us1, us_f, us_a,
+                            dense_us / us_st, ok ? "ok" : "FAIL");
                 fflush(stdout);
                 std::snprintf(line, sizeof line,
-                              "| %s | %s | %s | %d (%.1f%%) | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.1f | %.2fx | %.3f / %.3f | %.1e | %s |\n",
-                              cs.name.c_str(), cache, pol_name, kp * PG, 100.0 * kp / P, dense_us, us2, us1, us_s, us_sel,
-                              us_f, us_a, dense_us / us1, c1.mmean, c1.mmin, c1.err_dense, ok ? "ok" : "**FAIL**");
+                              "| %s | %s | %s | %d (%.1f%%) | %.1f | %.1f | %.1f | %.1f | %.1f + %.1f | %.1f + %.1f | %.1f | %.1f | %.2fx | %.3f / %.3f | %.1e | %s |\n",
+                              cs.name.c_str(), cache, pol_name, kp * PG, 100.0 * kp / P, dense_us, us2, us_st, us1, us_s,
+                              us_sel, us_s2, us_sel2, us_f, us_a, dense_us / us_st, cst.mmean, cst.mmin, cst.err_dense,
+                              ok ? "ok" : "**FAIL**");
                 md += line;
             }
         }

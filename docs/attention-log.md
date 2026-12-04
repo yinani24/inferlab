@@ -309,6 +309,40 @@ Timings below: us per layer, from the latest run (Kaggle version 6) unless noted
   kernel writes per-block (max, sum exp), and select merges them instead of
   re-reducing all bounds. Expected: v2 select ~23.6 -> ~17.6 us.
 
+## v11 stats in the two-kernel path (run 11)
+
+- **Idea:** keep score and select as two launches, but let
+  `quest_score<true>` write the per-block (max, sum exp) records, and let
+  `quest_select` merge them (warp g merges head g's 40 records) instead of
+  re-reading all bounds twice for v2's logsumexp. v1 needs no logsumexp, so
+  it is unchanged. Bench column `2k stats`.
+- **Result:** correct (all 84 rows pass, needle unchanged), but no faster.
+  Select got faster, score got slower by about as much:
+
+  | 1 x 16K real K/V, v2 | score | select | score + select | total 1024 tok |
+  |---|---|---|---|---|
+  | 2 kernels | 23.9 | 22.6 | 46.6 | 83.2 us |
+  | 2k stats | 29.3 | 19.0 | 48.4 | 85.2 us |
+  | fused | | | 61.4 | 98.0 us |
+
+  Random 1 x 32K: 70.6 -> 69.5 us (1 us better); 4 x 16K: ~2 us worse.
+- **Why:** both kernels are latency-bound, not bandwidth-bound.
+  - Each score block covers ~26 pages, so each warp runs its page loop once.
+    The stats add a dependent chain (an `exp` per page, 3 shuffle merges, a
+    barrier, a serial merge of 8 warps) to a kernel that is already mostly
+    fixed latency: +5.4 us.
+  - Select dropped only 3.6 us, not 6: the two reductions it removed read
+    just 2 bounds per thread. What remains is the radix select itself
+    (~17 us on 8 blocks), the same as v1's.
+- **Lesson:** in a short kernel, moving work does not save time unless it
+  removes a serial step. Bytes were never the cost here; barriers and
+  dependent chains were.
+- **Where the fixed ~41-47 us goes now:** score reads 8 heads x 1024 pages x
+  512 B = 4 MB in 24 us (~175 GB/s, 63% of the ceiling); select is ~17 us of
+  pure latency on 8 blocks. Options, untested: rescore only every few decode
+  steps and reuse the page set (amortizes both), or select with more blocks
+  per pair (a two-level top-k).
+
 ## Real K/V and baselines (run 8)
 
 - **Dense kernels on real K/V** (`results/attention-real-T4.md`, B=1, L=16K):

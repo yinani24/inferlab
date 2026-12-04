@@ -9,7 +9,10 @@
 //                    (fp16): bound = sum_d max(q_d * min_d, q_d * max_d).
 //                    Reads 512 bytes per page instead of the page's 4 KB (fp16)
 //                    or 2 KB (int8) of K.
-//   (1 and 2 also run as one launch, quest_fused: the last block of each pair selects)
+//                    quest_score<true> also writes per-block (max, sum of exp)
+//                    records, so step 2 need not re-read the bounds for v2.
+//   (1 and 2 also run as one launch, quest_fused: the last block of each pair
+//    selects. Correct, but slower than two kernels.)
 //   2. quest_select  one score per page from the 4 heads' bounds (the policy,
 //                    see QuestPolicy in sparse_ref.hpp), first / last pages
 //                    forced in, then the top-k pages per (seq, KV head).
@@ -131,13 +134,17 @@ __device__ void radix_topk(const uint32_t* key, int P, int k, int* __restrict__ 
 
 // ---------------------------------------------------------------- two kernels
 
-// Grid: B * Hkv * sblocks blocks of THREADS. Block covers pages
-// [sb * per, (sb+1) * per) of its pair; each warp scores 4 pages at a time:
-// 4 pages x 4 heads = 16 partial sums per lane, summed by v7's butterfly.
-// Writes bounds [pair][head][page].
-__global__ void __launch_bounds__(THREADS)
-quest_score(const half* __restrict__ Q, const half* __restrict__ Kmin, const half* __restrict__ Kmax,
-            Params p, int P, int sblocks, float* __restrict__ bounds) {
+// The scoring work of one block. Block sb of a pair covers pages
+// [sb * per, (sb+1) * per); each warp scores 4 pages at a time: 4 pages x 4
+// heads = 16 partial sums per lane, summed by v7's butterfly. Writes bounds
+// [pair][head][page]. With STATS it also keeps an online (max, sum of exp) of
+// scale * bound per head over the block's pages and writes it to stats
+// [pair][sblocks][G], so whoever selects can get each head's logsumexp by
+// merging sblocks small records instead of re-reading every bound.
+template <bool STATS>
+__device__ __forceinline__ void score_block(const half* __restrict__ Q, const half* __restrict__ Kmin,
+                                            const half* __restrict__ Kmax, const Params& p, int P, int sblocks,
+                                            float* __restrict__ bounds, float2* __restrict__ stats) {
     const int pair = blockIdx.x / sblocks, sb = blockIdx.x % sblocks;
     const int b = pair / p.Hkv, kvh = pair % p.Hkv, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int per = (P + sblocks - 1) / sblocks, p0 = sb * per, p1 = min(P, p0 + per);
@@ -146,21 +153,52 @@ quest_score(const half* __restrict__ Q, const half* __restrict__ Kmin, const hal
     for (int g = 0; g < G; ++g) q[g] = load4(Q + (size_t(b) * p.Hq + kvh * G + g) * D + 4 * lane);
     const size_t base = size_t(pair) * P;  // bounds of head h of this pair start at base * G + h * P
     const int mu = (lane >> 3) & 3;
+    float m = -INFINITY, s = 0.f;  // STATS: this lane's head, over the pages this lane wrote
     for (int pg = p0 + 4 * warp; pg < p1; pg += 4 * NW) {
         const float bd = score4(q, Kmin, Kmax, base, pg, p1, lane);
-        if ((lane & 1) == 0 && pg + mu < p1) bounds[(base * G + ((lane >> 1) & 3) * size_t(P)) + pg + mu] = bd;
+        if ((lane & 1) == 0 && pg + mu < p1) {
+            bounds[(base * G + ((lane >> 1) & 3) * size_t(P)) + pg + mu] = bd;
+            if (STATS) ms_merge(m, s, p.scale * bd, 1.f);
+        }
     }
+    if (!STATS) return;
+    __shared__ float2 wst[NW][G];
+    // per head: merge the lanes that share it (xor 8, 16 = other pages; odd lanes are empty)
+#pragma unroll
+    for (int o = 1; o <= 16; o <<= 1) {
+        if (o == 2 || o == 4) continue;  // those bits pick the head
+        const float m2 = __shfl_xor_sync(0xffffffffu, m, o), s2 = __shfl_xor_sync(0xffffffffu, s, o);
+        ms_merge(m, s, m2, s2);
+    }
+    if (lane < 2 * G && (lane & 1) == 0) wst[warp][lane >> 1] = make_float2(m, s);
+    __syncthreads();
+    if (threadIdx.x < G) {
+        float bm = -INFINITY, bs = 0.f;
+        for (int w = 0; w < NW; ++w) ms_merge(bm, bs, wst[w][threadIdx.x].x, wst[w][threadIdx.x].y);
+        stats[(size_t(pair) * sblocks + sb) * G + threadIdx.x] = make_float2(bm, bs);
+    }
+}
+
+// Grid: B * Hkv * sblocks blocks of THREADS. STATS: also write the per-block
+// (max, sum of exp) records that quest_select can merge (see score_block).
+template <bool STATS>
+__global__ void __launch_bounds__(THREADS)
+quest_score(const half* __restrict__ Q, const half* __restrict__ Kmin, const half* __restrict__ Kmax,
+            Params p, int P, int sblocks, float* __restrict__ bounds, float2* __restrict__ stats) {
+    score_block<STATS>(Q, Kmin, Kmax, p, P, sblocks, bounds, stats);
 }
 
 // Grid: B * Hkv blocks of SEL_THREADS, dynamic shared memory P * 4 bytes.
 // Writes the k pages with the largest keys (page_key) of each pair. Requires
-// sink + recent <= k <= P. Computes the per-head logsumexp itself (two block
-// reductions over the bounds).
+// sink + recent <= k <= P. The per-head logsumexp (policy v2) comes either
+// from quest_score<true>'s stats (stats != nullptr: warp g merges head g's
+// sblocks records) or, without them, from two block reductions over all the
+// bounds.
 constexpr int SEL_THREADS = 512;
 
 __global__ void __launch_bounds__(SEL_THREADS)
-quest_select(const float* __restrict__ bounds, int P, int k, int sink, int recent, int per_head, float scale,
-             int* __restrict__ pages) {
+quest_select(const float* __restrict__ bounds, const float2* __restrict__ stats, int sblocks, int P, int k,
+             int sink, int recent, int per_head, float scale, int* __restrict__ pages) {
     extern __shared__ uint32_t key[];
     __shared__ float red[SEL_THREADS / 32][G];
     __shared__ float stat[G];
@@ -189,7 +227,24 @@ quest_select(const float* __restrict__ bounds, int P, int k, int sink, int recen
         __syncthreads();  // stat / red are reused
     };
     float lse[G] = {};
-    if (per_head) {
+    if (per_head && stats) {
+        if (warp < G) {  // warp g: head g's records, one per score block
+            float m = -INFINITY, s = 0.f;
+            for (int i = lane; i < sblocks; i += 32) {
+                const float2 st = stats[(size_t(pair) * sblocks + i) * G + warp];
+                ms_merge(m, s, st.x, st.y);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float m2 = __shfl_xor_sync(0xffffffffu, m, o), s2 = __shfl_xor_sync(0xffffffffu, s, o);
+                ms_merge(m, s, m2, s2);
+            }
+            if (lane == 0) stat[warp] = m + __logf(s);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < G; ++g) lse[g] = stat[g];
+    } else if (per_head) {
         float mx[G], sm[G];
 #pragma unroll
         for (int g = 0; g < G; ++g) mx[g] = -INFINITY, sm[g] = 0.f;
@@ -210,52 +265,21 @@ quest_select(const float* __restrict__ bounds, int P, int k, int sink, int recen
 
 // ---------------------------------------------------------------- fused
 
-// quest_score + quest_select in one launch. Grid as quest_score, dynamic shared
-// memory P * 4 bytes. Each block also keeps an online (max, sum of exp) of
-// scale * bound per head over its own pages and writes it to `stats`
-// [pair][sblocks][G]. The last block of a pair to finish (atomic counter, as
-// v9_fuse) merges the stats into the logsumexp, builds the keys and runs the
-// radix select; the other blocks exit. Saves the second launch and the select
-// kernel's two reduction passes over the bounds. `counters` [pairs] start at 0
-// and are reset by the kernel.
+// quest_score<true> + quest_select in one launch. Grid as quest_score, dynamic
+// shared memory P * 4 bytes. The last block of a pair to finish (atomic
+// counter, as v9_fuse) merges the stats into the logsumexp, builds the keys and
+// runs the radix select; the other blocks exit. `counters` [pairs] start at 0
+// and are reset by the kernel. Run 10: correct but slower than two kernels (the
+// select runs on one 256-thread block, after the slowest score block).
 __global__ void __launch_bounds__(THREADS)
 quest_fused(const half* __restrict__ Q, const half* __restrict__ Kmin, const half* __restrict__ Kmax, Params p,
             int P, int sblocks, int k, int sink, int recent, int per_head, float* __restrict__ bounds,
             float2* __restrict__ stats, unsigned* __restrict__ counters, int* __restrict__ pages) {
     extern __shared__ uint32_t key[];
-    __shared__ float2 wst[NW][G];
     __shared__ float lse[G];
     __shared__ bool last;
-    const int pair = blockIdx.x / sblocks, sb = blockIdx.x % sblocks;
-    const int b = pair / p.Hkv, kvh = pair % p.Hkv, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int per = (P + sblocks - 1) / sblocks, p0 = sb * per, p1 = min(P, p0 + per);
-    float4 q[G];
-#pragma unroll
-    for (int g = 0; g < G; ++g) q[g] = load4(Q + (size_t(b) * p.Hq + kvh * G + g) * D + 4 * lane);
-    const size_t base = size_t(pair) * P;
-    const int mu = (lane >> 3) & 3;
-    float m = -INFINITY, s = 0.f;  // this lane's head, over the pages this lane wrote
-    for (int pg = p0 + 4 * warp; pg < p1; pg += 4 * NW) {
-        const float bd = score4(q, Kmin, Kmax, base, pg, p1, lane);
-        if ((lane & 1) == 0 && pg + mu < p1) {
-            bounds[(base * G + ((lane >> 1) & 3) * size_t(P)) + pg + mu] = bd;
-            ms_merge(m, s, p.scale * bd, 1.f);
-        }
-    }
-    // per head: merge the lanes that share it (xor 8, 16 = other pages; odd lanes are empty)
-#pragma unroll
-    for (int o = 1; o <= 16; o <<= 1) {
-        if (o == 2 || o == 4) continue;  // those bits pick the head
-        const float m2 = __shfl_xor_sync(0xffffffffu, m, o), s2 = __shfl_xor_sync(0xffffffffu, s, o);
-        ms_merge(m, s, m2, s2);
-    }
-    if (lane < 2 * G && (lane & 1) == 0) wst[warp][lane >> 1] = make_float2(m, s);
-    __syncthreads();
-    if (threadIdx.x < G) {
-        float bm = -INFINITY, bs = 0.f;
-        for (int w = 0; w < NW; ++w) ms_merge(bm, bs, wst[w][threadIdx.x].x, wst[w][threadIdx.x].y);
-        stats[(size_t(pair) * sblocks + sb) * G + threadIdx.x] = make_float2(bm, bs);
-    }
+    score_block<true>(Q, Kmin, Kmax, p, P, sblocks, bounds, stats);
+    const int pair = blockIdx.x / sblocks;
 
     // the last block of this pair to arrive selects
     __threadfence();
@@ -276,7 +300,7 @@ quest_fused(const half* __restrict__ Q, const half* __restrict__ Kmin, const hal
         lse[threadIdx.x] = bm + __logf(bs);
     }
     __syncthreads();
-    const float* bp = bounds + base * G;
+    const float* bp = bounds + size_t(pair) * P * G;
     for (int i = threadIdx.x; i < P; i += THREADS) key[i] = page_key(bp, P, i, lse, sink, recent, per_head, p.scale);
     radix_topk<THREADS>(key, P, k, pages + size_t(pair) * k);
 }
