@@ -10,6 +10,7 @@ Needs matplotlib (`pip install -e '.[plots]'`).
 from __future__ import annotations
 
 import re
+import tomllib
 from collections import defaultdict
 from pathlib import Path
 
@@ -343,6 +344,57 @@ def plot_serving_floor() -> None:
     save(fig, "serving-floor-by-gpu.png")
 
 
+# ---------------------------------------------------------------- 8. serving vs others on the same GPUs
+# Decode at 1 user as % of the bandwidth floor (weight bytes read per token / peak bandwidth).
+# (label, GB read per token, TPOT ms, source); details in results/serving-vs-online.md.
+ONLINE_DECODE = {
+    "T4": [  # 320 GB/s
+        ("Qwen2.5-3B fp16, vLLM", 6.17, 44.9, "github.com/Debasish-87/quantization-benchmark"),
+        ("Qwen2.5-3B GPTQ-Int4, vLLM", 2.07, 13.1, "same"),
+        ("Qwen2.5-7B AWQ, vLLM", 4.48, 26.6, "github.com/zhaoqiuyang/llm-inference-on-t4"),
+        ("Llama-2-7B Q4_0, llama.cpp", 3.82, 1e3 / 46.38, "llama.cpp discussion 15013"),
+    ],
+    "M4": [  # 120 GB/s
+        ("Llama-2-7B F16, llama.cpp", 13.48, 1e3 / 7.43, "llama.cpp discussion 4167"),
+        ("Llama-2-7B Q8_0, llama.cpp", 7.16, 1e3 / 13.54, "same"),
+        ("Llama-2-7B Q4_0, llama.cpp", 3.82, 1e3 / 24.11, "same"),
+    ],
+}
+OURS_NAME = {"fp16_tp1": "Qwen3-4B fp16, vLLM", "awq_tp1": "Qwen3-4B AWQ, vLLM",
+             "bf16": "Qwen3-1.7B bf16, MLX", "8bit": "Qwen3-1.7B 8-bit, MLX", "4bit": "Qwen3-1.7B 4-bit, MLX"}
+
+
+def plot_serving_online() -> None:
+    hw = {k: v["bandwidth_gbs"] for k, v in
+          tomllib.loads((ROOT / "configs/variants.toml").read_text())["hardware"].items()}
+    ours = {(r["device"], r["variant"]): num(r["% of peak bandwidth"]) for r in table("README.md")
+            if r["workload"] == "chat" and r["GPUs"] == "1"}
+    rows = []  # (label, value, is_ours, device)
+    for dev in ("T4", "M4"):
+        rows += [(OURS_NAME[v], val, True, dev) for (d, v), val in ours.items() if d == dev]
+        rows += [(name, 100 * gb / hw[dev] * 1e3 / tpot, False, dev) for name, gb, tpot, _ in ONLINE_DECODE[dev]]
+    fig, axes = plt.subplots(1, 2, figsize=(11, 3.6), sharex=True)
+    for ax, dev in zip(axes, ("T4", "M4")):
+        rs = [r for r in rows if r[3] == dev]
+        y = list(range(len(rs)))[::-1]
+        for yi, (name, v, mine, _) in zip(y, rs):
+            ax.barh(yi, v, height=0.7, color=BLUE if mine else GRAY, edgecolor=SURFACE, linewidth=2)
+            ax.text(v + 1.5, yi, f"{v:.0f}%", va="center", fontsize=9, color=INK2)
+        ax.set_yticks(y, [r[0] for r in rs])
+        ax.set_xlim(0, 100)
+        ax.grid(axis="y", visible=False)
+        ax.set_title(f"{dev} ({hw[dev]} GB/s)", loc="left", fontsize=11)
+    axes[0].set_xlabel("decode at 1 user, % of the bandwidth floor")
+    axes[1].set_xlabel("decode at 1 user, % of the bandwidth floor")
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in (BLUE, GRAY)]
+    fig.legend(handles, ["ours", "published, same GPU"], loc="lower center", bbox_to_anchor=(0.5, -0.1), ncol=2,
+               fontsize=9, frameon=False)
+    fig.suptitle("Serving decode vs published runs on the same GPUs (higher is better)", x=0.01, y=1.04,
+                 ha="left", fontsize=12)
+    fig.tight_layout()
+    save(fig, "serving-vs-online.png")
+
+
 def main() -> None:
     style()
     plot_kernels()
@@ -354,6 +406,7 @@ def main() -> None:
     plot_models()
     plot_published()
     plot_serving_floor()
+    plot_serving_online()
 
 
 if __name__ == "__main__":
