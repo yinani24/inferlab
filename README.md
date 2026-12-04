@@ -112,6 +112,8 @@ src/inferlab/
   compare.py              markdown tables, incl. % of peak memory bandwidth
 notebooks/build_kaggle.py generates the Kaggle serving notebook from [kaggle]
 notebooks/build_kaggle_cuda.py  Kaggle notebook for the CUDA kernels (+ real K/V, baselines)
+notebooks/dump_qwen3_kv.py      real Qwen3-4B K/V for the CUDA benches + the needle accuracy test
+notebooks/baselines_attention.py  PyTorch / cuBLAS / FlashInfer / vLLM attention on the same shapes
 notebooks/plot_attention.py     graphs in results/plots/ from the result tables
 tests/                    timing math vs a fake server; tables; every variant builds
 kernels/                  CPU references, CUDA and Metal kernels, benches
@@ -133,6 +135,8 @@ Every decode step reads all the weights once, so the fastest possible time per
 token is weight bytes / memory bandwidth. The tables compare each run to that floor.
 
 What the runs so far show:
+
+![Throughput per GPU vs speed per user, Qwen3-4B on a T4](results/T4-frontier.png)
 
 - **Decode reaches ~67% of peak memory bandwidth** on both an M4 (MLX) and a T4
   (vLLM fp16). Halving the weight bytes roughly halves the time per token.
