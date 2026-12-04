@@ -271,6 +271,44 @@ Timings below: us per layer, from the latest run (Kaggle version 6) unless noted
 - **Next:** score + select are now half the time at small budgets: fuse them
   into one kernel, or score only every few steps and reuse the page set.
 
+## v11 fused score + select (run 10)
+
+- **Idea:** do score and select in one launch (`quest_fused`) so the bounds
+  never make a round trip and one launch gap disappears.
+  - Each score block also keeps an online (max, sum exp) of its pages' scaled
+    bounds per query head and writes it to `stats`.
+  - After a `__threadfence`, every block bumps a per-pair counter. The block
+    that arrives last merges the stats into each head's logsumexp, builds the
+    page keys (bounds read with `__ldcg`, through L2), runs the same radix
+    top-k and resets the counter for the next launch.
+- **Result:** correct, but slower. All 84 rows pass the same checks as the
+  two-kernel path (true top-k against the CPU, bounds and output within
+  tolerance). Needle test unchanged.
+
+  | 1 x 16K real K/V, fp16 | score | select | score + select | fused | total 1024 tok (2 kernels / fused) |
+  |---|---|---|---|---|---|
+  | v1 | 23.9 | 17.6 | 41.5 | 61.5 | 78 / 98 us |
+  | v2 | 23.9 | 23.6 | 47.5 | 61.5 | 84 / 98 us |
+
+  Random data says the same: 1 x 32K 63-72 us as two kernels vs 85 fused;
+  4 x 16K 92-99 vs 106-110.
+- **What did work:** fused v1 and v2 cost the same. The logsumexp now comes
+  from the merged per-block stats, so the select kernel's two extra
+  reductions (the 6 us v2 paid over v1) are gone.
+- **Why it lost (likely, not profiled):**
+  - The removed round trip was small: 8 x 4 x 1024 bounds = 128 KB still in
+    L2, plus one launch gap of a few us.
+  - The selection now runs on the last block of each pair: 256 threads (the
+    score block size) instead of the select kernel's 512, so each radix pass
+    loops twice as often over the 1024 keys.
+  - That block can start only after the slowest of its pair's 40 score
+    blocks, and every score block pays a fence, an atomic and a stats write.
+- **Lesson:** the same as v9's fused merge. Fusing a small, serial tail into
+  a wide kernel trades a cheap launch for a narrow critical path.
+- **Next:** keep two kernels, but move the stats trick into them: the score
+  kernel writes per-block (max, sum exp), and select merges them instead of
+  re-reducing all bounds. Expected: v2 select ~23.6 -> ~17.6 us.
+
 ## Real K/V and baselines (run 8)
 
 - **Dense kernels on real K/V** (`results/attention-real-T4.md`, B=1, L=16K):
