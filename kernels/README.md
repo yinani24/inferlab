@@ -1,7 +1,11 @@
 # Decode kernels
 
-Two parts: decode **attention** in Metal (Apple M4, below) and the decode
-**matmul** in CUDA (NVIDIA T4, [further down](#cuda-decode-matmul-on-t4)).
+Three parts, each checked against a CPU reference before it is timed:
+
+- decode **attention** in Metal (Apple M4, below)
+- decode **attention** in CUDA (NVIDIA T4, [further down](#cuda-decode-attention-on-t4)),
+  including Quest-style sparse reads
+- decode **matmul** in CUDA (NVIDIA T4, [last](#cuda-decode-matmul-on-t4))
 
 ## Decode attention (Metal)
 
@@ -70,6 +74,52 @@ Once you're at the bandwidth ceiling, the only lever left is **moving fewer byte
   tensor cores and Quest-style sparse reads) is summarized in
   [`results/attention-summary.md`](../results/attention-summary.md); per-version
   notes in [`docs/attention-log.md`](../docs/attention-log.md).
+
+## CUDA: decode attention on T4
+
+The Metal ladder above, rebuilt for an NVIDIA T4 and taken further: v0 to v10
+dense kernels (flash-decoding splits, an int8 KV cache, tensor-core Q.K), then
+v11, which reads only the pages of the cache likely to matter (Quest-style).
+Full results and graphs: [`results/attention-summary.md`](../results/attention-summary.md).
+Reasoning per version: [`docs/attention-log.md`](../docs/attention-log.md).
+
+| | 1 user x 32K tokens, us per layer |
+|---|---|
+| v0 naive | 218,893 |
+| v3 split (flash-decoding) | 537 |
+| v10 tensor-core Q.K, fp16 cache | 532 (91% of measured bandwidth) |
+| v10, int8 cache | 298 |
+| v11 sparse, 1024 of 32K tokens, policy v2 | 107 |
+
+```bash
+make cuda-attention-bench   # dense v0-v10: verify vs CPU, time, writes results/attention-cuda-T4.md
+make cuda-sparse-bench      # v11 vs dense v10, writes results/attention-sparse-T4.md
+python notebooks/build_kaggle_cuda.py attention sparse real baselines   # all of it on Kaggle
+```
+
+### Files
+
+```
+common/attention_ref.hpp     CPU reference (also used by the Metal bench)
+common/sparse_ref.hpp        page bounds, selection policies (QuestPolicy), attention over chosen pages, mass kept
+common/kv_file.hpp           reader for real K/V dumps (KVD1 files)
+tests/test_sparse_ref.cpp    bounds hold, all pages == dense, top-k, peaky vs flat data, policies v1 / per-head / sink+recent
+cuda/common.cuh              CUDA_CHECK and the bandwidth-ceiling measurement, shared by the benches
+cuda/attention_kernels.cuh   v0-v9 + the split merge (attn_reduce_log2)
+cuda/attention_tc.cuh        v10: Q.K with mma.sync m16n8k8; dense or over a page list
+cuda/attention_sparse.cuh    v11: quest_score, quest_select (radix top-k), quest_fused
+cuda/bench_attention.cu      dense bench: random shapes or --kv-file
+cuda/bench_sparse.cu         sparse bench: 2 kernels / 2k stats / fused, policies v1 / v2, budgets
+```
+
+Scripts that feed the benches, in `notebooks/` (they run on a GPU with
+`torch` + `transformers`, e.g. on Kaggle):
+
+```
+dump_qwen3_kv.py         real Qwen3-4B K/V for the benches + the needle test (accuracy inside the model)
+baselines_attention.py   PyTorch SDPA, cuBLAS matmul, FlashInfer, vLLM Triton on the same shapes
+plot_attention.py        results/plots/*.png from the result tables (make plots)
+```
 
 ## CUDA: decode matmul on T4
 
