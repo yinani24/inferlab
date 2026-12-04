@@ -11,7 +11,8 @@ Two levels:
   in CUDA and Metal. Each one is checked against a CPU reference and measured
   against the hardware limit and against library implementations.
 
-Hardware so far: an Apple M4 (MLX, Metal) and Kaggle's free Tesla T4s (CUDA).
+Hardware: an Apple M4 (MLX, Metal) and Kaggle's free Tesla T4s (CUDA). Everything
+runs on hardware that needs no payment method.
 
 | start here | for |
 |---|---|
@@ -34,11 +35,9 @@ Hardware so far: an Apple M4 (MLX, Metal) and Kaggle's free Tesla T4s (CUDA).
 ## Quick start
 
 ```bash
-make setup        # venv + package + MLX + Modal client + pytest + matplotlib
+make setup        # venv + package + MLX + pytest + matplotlib
 make test         # unit tests, no GPU needed
 make local        # benchmark bf16 / 8-bit / 4-bit on this Mac
-make modal-login  # one-time, opens browser
-make cloud VARIANTS=bf16,fp8,fp8_kv GPU=H100   # needs a payment method on Modal
 make results      # rebuild results/README.md from every result file
 ```
 
@@ -75,27 +74,6 @@ with vLLM on Kaggle's two free T4s (no credit card). It is generated from the
 3. *Run All*; download `results/` from the Output tab into this repo's `results/`
 4. `make results` rebuilds the tables
 
-## Serve a model on Modal
-
-A live OpenAI-compatible endpoint, built from any `[cloud]` variant:
-
-```bash
-make keygen                        # once: random API key into .env (gitignored)
-make serve VARIANT=fp8             # dev: temporary URL, stops on Ctrl-C
-make deploy VARIANT=fp8            # persistent URL, scales to zero after 5 idle minutes
-make chat URL=https://<your-app>.modal.run
-make bench-remote URL=https://<your-app>.modal.run VARIANT=fp8
-make stop VARIANT=fp8              # remove the deployed endpoint
-```
-
-Safety defaults in `src/inferlab/modal_serve.py`: API key required on every
-request (Modal URLs are public), at most one GPU container, GPU released after
-5 idle minutes. The first request after idle pays a cold start (container
-start + weight load, minutes for an 8B model).
-
-`bench-remote` runs from your machine, so TTFT includes internet round trips.
-For clean engine numbers use `make cloud`, which benchmarks inside the GPU container.
-
 ## Layout
 
 ```
@@ -107,8 +85,6 @@ src/inferlab/
   server.py               start engine subprocess, wait for /v1/models, always stop it
   config.py               load variants, build vLLM / SGLang commands
   local.py                Mac runner: download, quantize, serve with mlx_lm, bench
-  modal_app.py            GPU runner: engine + bench inside one Modal container
-  modal_serve.py          live endpoint: engine behind a public URL + API key
   compare.py              markdown tables, incl. % of peak memory bandwidth
 notebooks/build_kaggle.py generates the Kaggle serving notebook from [kaggle]
 notebooks/build_kaggle_cuda.py  Kaggle notebook for the CUDA kernels (+ real K/V, baselines)
@@ -184,6 +160,5 @@ Reasoning per version: [`docs/attention-log.md`](docs/attention-log.md).
 
 - Kaggle variants `awq_dp2`, `no_prefix_tp1` and the `shared` workload: in the
   notebook, not run yet.
-- `modal_app.py` and `modal_serve.py` build their commands (tests cover this) but
-  have never run: Modal requires a payment method for GPUs.
-- vLLM and SGLang are unpinned, so a flag may need adjusting on a new version.
+- vLLM is unpinned, so a flag may need adjusting on a new version. SGLang commands
+  are built by `config.py` (tests cover this) but no variant uses SGLang yet.

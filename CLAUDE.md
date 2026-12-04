@@ -23,8 +23,8 @@ Start with:
   - `notebooks/kaggle_run/` (Kaggle metadata with the username) and
     `notebooks/kaggle_out/` are gitignored. Don't print the kernel id or title.
   - Scan staged diffs before every commit (command in `docs/workflow.md`).
-- **No payment details anywhere.** Modal GPU runs stay blocked unless the owner
-  sets them up themselves.
+- **No payment details anywhere.** GPU runs use Kaggle's free T4s; no paid cloud
+  GPUs (the Modal runner was removed for this reason).
 - **Don't touch CI** (`.github/workflows/`) as part of an experiment.
 - **Qwen3 thinking mode stays on** in benchmarks.
 - **Commits:** one branch per experiment, `feat/<topic>`, PR into `main`.
