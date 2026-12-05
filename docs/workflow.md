@@ -4,6 +4,18 @@ The rule: **measure, change one thing, measure again**, and write down what
 happened, including when it didn't work. Open items live in
 [`roadmap.md`](roadmap.md).
 
+## Setup
+
+```bash
+make setup        # venv + package + MLX + pytest + matplotlib
+make test         # unit tests, no GPU needed
+make local        # serving benchmark: bf16 / 8-bit / 4-bit on this Mac
+make results      # rebuild results/README.md from every result file
+make kernels-test && make kernels-bench   # C++ CPU tests + Metal kernels (Mac)
+make cuda-bench                           # CUDA kernels (NVIDIA GPU)
+make plots                                # redraw results/plots/ from the result tables
+```
+
 ## The loop
 
 1. **Pick one item** from the roadmap. Write the hypothesis in one line: what
@@ -58,6 +70,26 @@ make kaggle-cuda-notebook                           # restore the default notebo
 - No CUDA on a Mac: Kaggle doubles as the compile check. CI also compiles the
   CUDA sources in an `nvidia/cuda` container (no GPU).
 
+## Serving benchmarks on Kaggle's T4s
+
+[`../notebooks/kaggle_vllm_t4.ipynb`](../notebooks/kaggle_vllm_t4.ipynb) serves
+Qwen3-4B with vLLM on Kaggle's two free T4s (no credit card). It is generated from
+the `[kaggle]` section of `configs/variants.toml`: add a variant there, then
+`make kaggle-notebook`.
+
+1. kaggle.com → *Create* → *New Notebook* → *File* → *Import Notebook* → upload the `.ipynb`
+2. *Session options*: Accelerator **GPU T4 x2**, Internet **On** (phone-verified account)
+3. *Run All*; download `results/` from the Output tab into this repo's `results/`
+4. `make results` rebuilds the tables
+
+### Workloads
+
+| `--workload` | What it sends | Use it to test |
+|---|---|---|
+| `chat` | unique ~600-token prompts | baseline throughput and latency |
+| `repeat` | "rewrite this code" tasks | n-gram speculative decoding |
+| `shared` | ~1500-word shared system prompt + unique question | prefix caching / RadixAttention |
+
 ## Conventions
 
 - **Numbers come from files.** Quote result tables, not memory. Estimates (e.g.
@@ -87,3 +119,25 @@ make kaggle-cuda-notebook                           # restore the default notebo
 | Result tables, JSON, graphs | `results/`, `results/plots/` |
 | Reasoning per experiment | `docs/*-log.md` |
 | What to do next | `docs/roadmap.md` |
+
+## Layout
+
+```
+docs/roadmap.md           open experiments; docs/workflow.md: how to run one
+docs/*-log.md             reasoning per kernel version
+configs/variants.toml     hardware specs + experiments per target (local, kaggle)
+src/inferlab/
+  bench.py                load generator: TTFT, TPOT, tok/s across concurrency levels
+  server.py               start engine subprocess, wait for /v1/models, always stop it
+  config.py               load variants, build vLLM / SGLang commands
+  local.py                Mac runner: download, quantize, serve with mlx_lm, bench
+  compare.py              markdown tables, incl. % of peak memory bandwidth
+notebooks/build_kaggle.py generates the Kaggle serving notebook from [kaggle]
+notebooks/build_kaggle_cuda.py  Kaggle notebook for the CUDA kernels (+ real K/V, baselines)
+notebooks/dump_qwen3_kv.py      real Qwen3-4B K/V for the CUDA benches + the needle accuracy test
+notebooks/baselines_attention.py  PyTorch / cuBLAS / FlashInfer / vLLM attention on the same shapes
+notebooks/plot_attention.py     graphs in results/plots/ from the result tables
+tests/                    timing math vs a fake server; tables; every variant builds
+kernels/                  CPU references, CUDA and Metal kernels, benches
+results/                  serving JSON + tables, kernel result tables, plots/
+```

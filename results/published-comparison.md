@@ -127,7 +127,7 @@ weights + KV.
 | | engine | model | % of floor, 1 user |
 |---|---|---|---|
 | **ours, T4** | vLLM fp16 / AWQ | Qwen3-4B | 68% / 53% |
-| **ours, M4** | MLX bf16 / 8-bit / 4-bit | Qwen3-4B | 67% / 71% / 65% |
+| **ours, M4** | MLX bf16 / 8-bit / 4-bit | Qwen3-1.7B | 67% / 71% / 65% |
 | arXiv 2605.30571, L4 | PyTorch (SDPA) | Qwen2.5-7B, ctx 2048 | 81% |
 | same, L40S | | | 72% |
 | same, A100 | | | 31% |
